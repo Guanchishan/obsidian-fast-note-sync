@@ -5,7 +5,7 @@ import { ReceiveFileSyncUpdateMessage, FileUploadMessage, FileSyncChunkDownloadM
 import { hashContent, hashArrayBuffer, FILE_HASH_THRESHOLD, FileRangeReader, getPluginDir, dump, dumpError, sleep, isPathExcluded, getSafeCtime, isLargeBinarySyncRisk, describeBinarySyncLimit, showSyncNotice, checkAndNotifyCaseConflict, logMemorySnapshot, hashFileAsync, hashFileWithStat, vaultDelete, vaultTrash } from "../utils/helpers";
 import { FileCloudPreview } from "../storage/file_cloud_preview";
 import { SyncLogManager } from "./sync_log_manager";
-import { HttpApiService } from "../api/http_api_service";
+import { HttpApiService, FileInfoResponse } from "../api/http_api_service";
 import type FastSync from "../../main";
 
 
@@ -427,6 +427,87 @@ const keepEditedFile = async (plugin: FastSync, path: string): Promise<void> => 
   SyncLogManager.getInstance().addLog('receive', 'FileDownloadRecover', `The local file was changed after an interrupted download; that version was kept as ${copyPath}`, 'success', path)
 }
 
+// 附件上传前的冲突检查：本机改过，服务端也被别的设备改过（与本机上次同步的版本不同）时，
+// 不上传覆盖，而是把本机版本另存为冲突副本，再下载服务端版本。笔记有自己的冲突处理，这里只管附件。
+// Conflict check before an attachment upload. When this device changed the file and the server holds a version
+// that another device changed since this device last synced, don't overwrite it: keep the local version as a
+// conflict copy and download the server's version. Notes have their own conflict handling; this covers attachments.
+const FILE_CONFLICT_CHECK_TIMEOUT_MS = 10000
+// 已为哪个服务端版本留过冲突副本，避免下载失败后每轮同步都再复制一份
+// The server version a conflict copy was already kept for, so a failed download doesn't make a new copy every round
+const keptConflictCopies = new Map<string, string>()
+
+const conflictCopyPath = (plugin: FastSync, path: string): string => {
+  const time = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().replace(/\D/g, "").slice(0, 14)
+  const dot = path.lastIndexOf(".")
+  const hasExt = dot > path.lastIndexOf("/") + 1
+  const base = hasExt ? path.slice(0, dot) : path
+  const ext = hasExt ? path.slice(dot) : ""
+  // JSON 多是其他插件的数据（如旁注插件的 side-note-data），插件可能会删掉认不得的 JSON，所以放进本插件目录，只留在本机
+  // JSON files are mostly other plugins' data (such as side-note-data), and a plugin may remove JSON it doesn't
+  // recognise, so the copy goes into this plugin's folder and stays on this device.
+  if (ext.toLowerCase() === ".json") return `${getPluginDir(plugin)}/conflict-files/${base.replace(/\//g, "__")}.conflict.${time}${ext}`
+  return `${base}.conflict.${time}${ext}`
+}
+
+/**
+ * 查询服务端版本，判断这次上传会不会覆盖别的设备的改动；查不到或出错时返回 null，照旧上传
+ * Look up the server's version and decide whether this upload would overwrite another device's change.
+ * Returns null when it can't tell (lookup failed, no record), and the upload goes ahead as before.
+ */
+const findUploadConflict = async (plugin: FastSync, path: string, baseHash: string, contentHash: string): Promise<FileInfoResponse | null> => {
+  const controller = new AbortController()
+  const timer = window.setTimeout(() => controller.abort(), FILE_CONFLICT_CHECK_TIMEOUT_MS)
+  try {
+    const info = await new HttpApiService(plugin).getFileInfo(path, controller.signal)
+    if (!info || !info.contentHash || info.isRecycle === true || info.path !== path) return null
+    if (info.contentHash === baseHash || info.contentHash === contentHash) return null
+    // 服务端修改时间仍是本机上次同步时的时间，只是哈希算法不同造成字串不同，不算冲突
+    // The server's mtime is still the one this device last synced; only the hash format differs. Not a conflict.
+    const syncedMtime = plugin.lastSyncMtime.get(path)
+    if (syncedMtime !== undefined && info.mtime === syncedMtime) return null
+    return info
+  } catch (e) {
+    dump(`File conflict check skipped (server lookup failed): ${path}`, e instanceof Error ? e.message : String(e))
+    return null
+  } finally {
+    window.clearTimeout(timer)
+  }
+}
+
+/**
+ * 把本机版本另存为冲突副本；成功返回副本路径
+ * Keep the local version as a conflict copy and return its path.
+ */
+const keepConflictCopy = async (plugin: FastSync, file: TFile): Promise<string> => {
+  const copyPath = conflictCopyPath(plugin, file.path)
+  if (copyPath.startsWith(`${getPluginDir(plugin)}/`)) {
+    const adapter = plugin.app.vault.adapter
+    const dir = copyPath.slice(0, copyPath.lastIndexOf("/"))
+    if (!(await adapter.exists(dir))) await adapter.mkdir(dir)
+    await adapter.copy(file.path, copyPath)
+  } else {
+    await plugin.app.vault.copy(file, copyPath)
+  }
+  return copyPath
+}
+
+/**
+ * 下载要覆盖的本地文件若在上次同步后改过、又不是这次要下载的版本，返回它现在的哈希；否则返回 null
+ * If the local file a download would overwrite changed since the last sync and isn't the incoming version,
+ * return its current hash; otherwise null.
+ */
+const unsyncedLocalHash = async (plugin: FastSync, path: string, incomingHash: string): Promise<string | null> => {
+  const base = plugin.fileHashManager.getPathHash(path)
+  if (base === null) return null
+  const stat = await plugin.app.vault.adapter.stat(path)
+  if (!stat) return null
+  let hash = plugin.fileHashManager.getValidHash(path, stat.mtime, stat.size)
+  if (hash === null) hash = (await hashFileWithStat(plugin.app, path)).hash
+  if (hash === base || (incomingHash && hash === incomingHash)) return null
+  return hash
+}
+
 // 上传中的文件追踪，用于删除时取消上传
 const activeUploadsMap = new Map<string, { cancelled: boolean; checkpointKey?: string }>()
 
@@ -744,6 +825,7 @@ export const fileModify = async function (file: TAbstractFile, plugin: FastSync,
     return
   }
 
+  let conflictDownload: FileInfoResponse | null = null
   await plugin.lockManager.withLock(file.path, async () => {
     plugin.addIgnoredFile(file.path)
     try {
@@ -770,6 +852,23 @@ export const fileModify = async function (file: TAbstractFile, plugin: FastSync,
         contentHash = hashed.hash
         stat = { ...stat, mtime: hashed.mtime, size: hashed.size }
         logMemorySnapshot(`after modify hash ${file.path}`)
+      }
+
+      // 本机确实改过时，先确认服务端没被别的设备改过，否则不覆盖
+      // When this device really changed the file, first make sure no other device changed the server's version
+      if (baseHash !== null && contentHash !== baseHash && !plugin.settings.cloudPreviewEnabled) {
+        const server = await findUploadConflict(plugin, file.path, baseHash, contentHash)
+        if (server) {
+          const keptFor = keptConflictCopies.get(file.path)
+          if (keptFor !== `${server.contentHash}|${contentHash}`) {
+            const copyPath = await keepConflictCopy(plugin, file)
+            keptConflictCopies.set(file.path, `${server.contentHash}|${contentHash}`)
+            dump(`File conflict: kept local version as ${copyPath}, downloading the server version: ${file.path}`)
+            SyncLogManager.getInstance().addLog('send', 'FileUploadConflict', `Another device changed this file on the server; this device's version was kept as ${copyPath} and the server's version is downloaded`, 'success', file.path)
+          }
+          conflictDownload = server
+          return
+        }
       }
 
       const data = {
@@ -800,6 +899,21 @@ export const fileModify = async function (file: TAbstractFile, plugin: FastSync,
       plugin.removeIgnoredFile(file.path)
     }
   }, { maxRetries: 5, retryInterval: 50 });
+
+  // 锁外再请求下载，下载写盘时要拿同一把锁 / Request the download outside the lock; the download write takes the same lock
+  const server = conflictDownload as FileInfoResponse | null
+  if (server) {
+    await receiveFileSyncUpdate({
+      vault: plugin.settings.vault,
+      path: file.path,
+      pathHash: hashContent(file.path),
+      contentHash: server.contentHash,
+      size: server.size,
+      mtime: server.mtime,
+      ctime: server.ctime || 0,
+      lastTime: 0,
+    }, plugin)
+  }
 }
 
 /**
@@ -2195,6 +2309,18 @@ const handleFileChunkDownloadComplete = async function (session: FileDownloadSes
         throw new Error("Download skipped: local file changed after the interrupted download")
       }
       if (state === "edited") await keepEditedFile(plugin, normalizedPath)
+      // 本机在上次同步后改过、还没上传成功的版本，覆盖前先另存，免得别的设备的版本把它直接盖掉
+      // A local change made since the last sync and not uploaded yet is kept as a copy before the overwrite,
+      // so another device's version doesn't silently replace it.
+      const existing = hadMarker ? null : plugin.app.vault.getFileByPath(normalizedPath)
+      if (existing) {
+        const localHash = await unsyncedLocalHash(plugin, normalizedPath, session.contentHash || "")
+        if (localHash !== null && keptConflictCopies.get(normalizedPath) !== `${session.contentHash}|${localHash}`) {
+          const copyPath = await keepConflictCopy(plugin, existing)
+          keptConflictCopies.set(normalizedPath, `${session.contentHash}|${localHash}`)
+          SyncLogManager.getInstance().addLog('receive', 'FileDownloadConflict', `This device changed the file since the last sync; that version was kept as ${copyPath} before the server's version was written`, 'success', session.path)
+        }
+      }
 
       plugin.addIgnoredFile(normalizedPath)
       const timeOptions = { ...(session.ctime > 0 && { ctime: session.ctime }), ...(session.mtime > 0 && { mtime: session.mtime }) }

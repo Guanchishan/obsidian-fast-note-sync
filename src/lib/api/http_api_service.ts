@@ -137,6 +137,7 @@ export interface FileInfoResponse {
     pathHash: string;
     size: number;
     mtime: number;
+    ctime?: number;
     contentHash: string;
     isRecycle: boolean;
     updatedAt: string;
