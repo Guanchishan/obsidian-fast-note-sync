@@ -1,6 +1,6 @@
 import { TFolder, TFile, normalizePath } from "obsidian";
 
-import { receiveFileUpload, receiveFileSyncUpdate, receiveFileSyncDelete, receiveFileSyncMtime, receiveFileSyncChunkDownload, receiveFileSyncEnd, checkAndUploadAttachments, receiveFileSyncRename, receiveFileRenameAck, receiveFileUploadAck, receiveFileDeleteAck, isPluginUnloading, hasPendingDownloadCommit, recoverInterruptedDownloads, resetDownloadCommitAttempts } from "./operator_file";
+import { receiveFileUpload, receiveFileSyncUpdate, receiveFileSyncDelete, receiveFileSyncMtime, receiveFileSyncChunkDownload, receiveFileSyncEnd, checkAndUploadAttachments, receiveFileSyncRename, receiveFileRenameAck, receiveFileUploadAck, receiveFileDeleteAck, isPluginUnloading, hasPendingDownloadCommit, recoverInterruptedDownloads, resetDownloadCommitAttempts, retryUnfinishedDownloads } from "./operator_file";
 import { hashContent, hashContentAsync, dump, isPathExcluded, isFolderSyncPathExcluded, configIsPathExcluded, getConfigSyncCustomDirs, generateUUID, showSyncNotice, isLargeBinarySyncRisk, describeBinarySyncLimit, hashFileAsync, formatFileSize, yieldToMain, getPluginDir, dumpError } from "../utils/helpers";
 import { receiveConfigSyncModify, receiveConfigUpload, receiveConfigSyncMtime, receiveConfigSyncDelete, receiveConfigSyncEnd, configAllPaths, receiveConfigSyncClear, receiveConfigModifyAck, receiveConfigDeleteAck } from "./operator_config";
 import { receiveNoteSyncModify, receiveNoteUpload, receiveNoteSyncMtime, receiveNoteSyncDelete, receiveNoteSyncEnd, receiveNoteSyncRename, receiveNoteModifyAck, receiveNoteRenameAck, receiveNoteDeleteAck } from "./operator_note";
@@ -283,7 +283,9 @@ export function checkSyncCompletion(plugin: FastSync, intervalId?: number, syncS
     }
 
     // 重新下载上次写盘被打断的附件 / Download again attachments whose last write was interrupted
-    void recoverInterruptedDownloads(plugin).catch(e => dumpError("[Sync] Interrupted download recovery failed", e));
+    void recoverInterruptedDownloads(plugin).catch(e => dumpError("[Sync] Interrupted download recovery failed", e))
+      // 重新请求之前失败或没下完的附件 / Request again attachments whose earlier download failed or never finished
+      .then(() => retryUnfinishedDownloads(plugin)).catch(e => dumpError("[Sync] Retrying unfinished downloads failed", e));
 
     // 如果开启了云预览，在首次同步后检查所有附件在服务端的状态
     if (plugin.settings.cloudPreviewEnabled) {
