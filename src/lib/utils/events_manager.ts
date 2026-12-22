@@ -345,8 +345,10 @@ export class EventManager {
    * @param delayset 额外延迟时间
    */
   private runWithDelay(key: string, task: () => void | Promise<void>, delayset: number = 0, lockRequeue: number = 0) {
-    // 如果已有相同 key 的定时器，先清除
-    if (this.rawEventTimers.has(key)) {
+    // 如果已有相同 key 的定时器，先清除（重新入队的任务也在其中，所以同一路径只保留最新的一个）
+    // Clear any timer for this key first. Requeued tasks are kept there too, so one path keeps only its latest task.
+    const hadPending = this.rawEventTimers.has(key)
+    if (hadPending) {
       window.clearTimeout(this.rawEventTimers.get(key))
       this.rawEventTimers.delete(key)
     }
@@ -357,7 +359,34 @@ export class EventManager {
     // withLock 返回 null 表示抢锁失败且任务被丢弃——此时延迟 1s 重新入队，
     // 最多 60 次（约 1 分钟窗口），避免同步风暴期间的 vault 事件被静默吞掉。
     // 任务正常执行时返回的是 task() 的返回值（通常为 undefined），不会误判。
+    // 下载写盘时每追加一片都会触发一次 modify 事件。以前每个事件各自抢锁、各自每秒重排，
+    // 一个大文件就能在日志里留下几百行抢锁失败，把只保留 1000 行的日志洗掉。
+    // 现在路径被占用时不去抢锁，只为这个路径保留一个重排定时器，新事件会替换它。
+    // Each appended chunk of a download write fires a modify event. Every event used to try the lock and
+    // requeue itself every second, so one large file left hundreds of lock failures in the log, which keeps
+    // only 1000 lines. Now a busy path is not tried at all, and it keeps a single requeue timer that newer
+    // events replace.
+    const requeue = () => {
+      // 等锁期间来了更新的事件：它已经排好，这个就不必再排
+      // A newer event for this path arrived while waiting for the lock and is already queued
+      if (this.rawEventTimers.has(key)) return
+      if (lockRequeue < 60) {
+        if (!hadPending && lockRequeue === 0) dump(`EventManager: ${key} is busy, the event will run once it is free`)
+        const timer = window.setTimeout(() => {
+          this.rawEventTimers.delete(key)
+          this.runWithDelay(key, task, delayset, lockRequeue + 1)
+        }, 1000)
+        this.rawEventTimers.set(key, timer)
+      } else {
+        dump(`EventManager: task dropped after ${lockRequeue} lock requeues: ${key}`)
+      }
+    }
+
     const runLocked = (maxRetries: number, retryInterval: number) => {
+      if (this.plugin.lockManager.isLocked(key)) {
+        requeue()
+        return
+      }
       void this.plugin.lockManager.withLock(
         key,
         async () => {
@@ -365,13 +394,7 @@ export class EventManager {
         },
         { maxRetries, retryInterval },
       ).then((result) => {
-        if (result === null) {
-          if (lockRequeue < 60) {
-            window.setTimeout(() => this.runWithDelay(key, task, delayset, lockRequeue + 1), 1000)
-          } else {
-            dump(`EventManager: task dropped after ${lockRequeue} lock requeues: ${key}`)
-          }
-        }
+        if (result === null) requeue()
       })
     }
 

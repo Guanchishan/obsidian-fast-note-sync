@@ -39,6 +39,14 @@ export class LockManager {
     }
 
     /**
+     * 该标识当前是否被占用（不等待、不重试）
+     * Whether the key is held right now (no wait, no retry)
+     */
+    public isLocked(key: string): boolean {
+        return this.fallbackLocks?.has(key) ?? false;
+    }
+
+    /**
      * 释放锁
      */
     private release(key: string) {
