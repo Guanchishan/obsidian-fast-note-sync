@@ -1,0 +1,118 @@
+// 未完成下载和写盘标记另存到插件目录的文件：localStorage 写满（iPad 上常见）时重启后仍能找回，
+// 且启动时以文件为准，不会被 localStorage 里留下的旧值带偏（内存 Vault）。
+// Unfinished downloads and write markers are also kept in a plugin-folder file: they survive a restart when
+// localStorage is full (common on iPads), and at startup the file wins over stale localStorage values.
+const fs = require("node:fs");
+const vm = require("node:vm");
+const path = require("node:path");
+const assert = require("node:assert/strict");
+const ts = require("typescript");
+
+const root = path.join(__dirname, "..");
+const source = fs.readFileSync(path.join(root, "src/lib/sync/operator_file.ts"), "utf8") +
+  "\nexport { rememberDownload as testRemember, markDownloadCommit as testMark, getUnfinishedDownloads as testUnfinished };\n";
+const code = ts.transpileModule(source, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+
+const noop = () => {};
+let timers = [];
+const runTimers = () => { const due = timers; timers = []; due.forEach((fn) => fn()); };
+const excluded = [];
+
+const load = () => {
+  const mod = { exports: {} };
+  vm.runInNewContext(code, {
+    module: mod, exports: mod.exports, console, Uint8Array, ArrayBuffer, Map, Set, JSON, Promise,
+    window: { setTimeout: (fn) => { timers.push(fn); return timers.length; }, clearTimeout: noop },
+    require: (id) => {
+      if (id === "obsidian") return { TFile: class {}, normalizePath: (p) => p, Platform: { isMobile: true } };
+      if (id === "../utils/helpers") {
+        return { dump: noop, dumpError: noop, getPluginDir: () => ".plugin", configAddPathExcluded: (p) => excluded.push(p) };
+      }
+      if (id.includes("sync_log_manager")) return { SyncLogManager: { getInstance: () => ({ addLog: noop, addOrUpdateLog: noop }) } };
+      return {};
+    },
+  });
+  return mod.exports;
+};
+
+// A vault adapter backed by a Map, shared across "restarts"
+const disk = new Map();
+const adapter = {
+  exists: async (p) => disk.has(p),
+  read: async (p) => { if (!disk.has(p)) throw new Error("missing"); return disk.get(p); },
+  write: async (p, d) => { disk.set(p, d); },
+};
+const makePlugin = (ls) => ({
+  app: { vault: { adapter, getFileByPath: () => null } },
+  // localStorage that is full: writes are dropped, the old value stays
+  localStorageManager: { savePending: noop, clearPending: noop, loadPending: (k) => new Map(Object.entries(ls[k] || {})) },
+});
+
+(async () => {
+  const file = ".plugin/downloadState.json";
+
+  // 1. Full localStorage: the unfinished download still survives a restart through the file
+  {
+    const ops = load();
+    const plugin = makePlugin({});
+    await ops.loadDownloadState(plugin);
+    assert.ok(excluded.includes(file), "state file kept out of config sync");
+    ops.testRemember(plugin, "FNS-test3.wav", { size: 209715244, mtime: 1, ctime: 1, contentHash: "1278289612" });
+    runTimers(); runTimers();
+    await ops.flushDownloadState(plugin);
+    const saved = JSON.parse(disk.get(file));
+    assert.ok(saved.unfinishedDownloads["FNS-test3.wav"], "written to the file");
+
+    const restarted = load();
+    const plugin2 = makePlugin({});
+    await restarted.loadDownloadState(plugin2);
+    assert.ok(restarted.testUnfinished(plugin2).has("FNS-test3.wav"), "restored after restart");
+  }
+
+  // 2. The file wins over stale localStorage values
+  {
+    disk.set(file, JSON.stringify({ version: 1, pendingDownloadCommits: {}, unfinishedDownloads: {} }));
+    const ops = load();
+    const stale = { unfinishedDownloads: { "old.wav": "{}" }, pendingDownloadCommits: { "old.wav": "{}" } };
+    const plugin = makePlugin(stale);
+    await ops.loadDownloadState(plugin);
+    assert.equal(ops.testUnfinished(plugin).has("old.wav"), false, "stale unfinished entry dropped");
+    assert.equal(ops.hasPendingDownloadCommit(plugin, "old.wav"), false, "stale marker dropped");
+  }
+
+  // 3. No file yet (first start after the upgrade): localStorage is used
+  {
+    disk.clear();
+    const ops = load();
+    const plugin = makePlugin({ unfinishedDownloads: { "a.wav": "{}" } });
+    await ops.loadDownloadState(plugin);
+    assert.ok(ops.testUnfinished(plugin).has("a.wav"));
+  }
+
+  // 4. A write marker is on disk once flushDownloadState resolves
+  {
+    disk.clear();
+    const ops = load();
+    const plugin = makePlugin({});
+    await ops.loadDownloadState(plugin);
+    ops.testMark(plugin, "big.mp4", { size: 1, mtime: 1, ctime: 1, startedAt: 1 });
+    await ops.flushDownloadState(plugin);
+    assert.ok(JSON.parse(disk.get(file)).pendingDownloadCommits["big.mp4"]);
+    const restarted = load();
+    const plugin2 = makePlugin({});
+    await restarted.loadDownloadState(plugin2);
+    assert.equal(restarted.hasPendingDownloadCommit(plugin2, "big.mp4"), true);
+  }
+
+  // 5. An unreadable file falls back to localStorage
+  {
+    disk.set(file, "{not json");
+    const ops = load();
+    const plugin = makePlugin({ unfinishedDownloads: { "b.wav": "{}" } });
+    await ops.loadDownloadState(plugin);
+    assert.ok(ops.testUnfinished(plugin).has("b.wav"));
+  }
+  console.log("download state file tests passed");
+})().catch((e) => { console.error(e); process.exitCode = 1; });

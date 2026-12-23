@@ -114,6 +114,8 @@ export interface FileDownloadSession {
     initialSlotKey?: string;
     /** Last time a response or chunk arrived for this session; used by the stalled-download watchdog */
     lastActivityAt?: number;
+    /** 分片已收齐、正在写入 vault：看门狗不能把它当成卡住的下载 / All chunks are in and the file is being written: not a stalled download */
+    committing?: boolean;
 }
 
 export interface ReceiveMtimeMessage {

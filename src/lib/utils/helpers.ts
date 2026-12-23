@@ -702,6 +702,38 @@ export const hashFileWithStat = async function (app: App, path: string): Promise
 }
 
 /**
+ * 大文件的旧版内容哈希。插件 2.3.1 以前、以及 REST/MCP 上传，大文件只取头尾各 5 MB；
+ * 另有一个已知的旧 bug 把头部取了三次。这些值仍留在服务端和本机记录里，只用来判断「内容其实没变」。
+ * 小文件只有一种算法，返回空数组。
+ * Legacy content hashes of a large file. Plugin versions before 2.3.1, and uploads through REST/MCP, hashed
+ * only the first and last 5 MB; a known old bug hashed the head three times. Those values are still in server
+ * and local records, and are used here only to tell that the content did not really change.
+ * Small files have a single algorithm, so the result is empty.
+ */
+export const hashFileLegacyVariants = async function (app: App, path: string): Promise<string[]> {
+  const stat = await app.vault.adapter.stat(path)
+  if (!stat || stat.size <= FILE_HASH_THRESHOLD) return []
+  const size = stat.size
+  const reader = new FileRangeReader(app, path)
+  let head: Uint8Array
+  let tail: Uint8Array
+  try {
+    head = await reader.read(0, FILE_HASH_SLICE_SIZE)
+    tail = await reader.read(size - FILE_HASH_SLICE_SIZE, FILE_HASH_SLICE_SIZE)
+  } finally {
+    reader.close()
+  }
+  const view = new Uint8Array(FILE_HASH_SLICE_SIZE * 3)
+  view.set(head, 0)
+  view.set(tail, FILE_HASH_SLICE_SIZE)
+  const headTail = await computeRollingHash(view.subarray(0, FILE_HASH_SLICE_SIZE * 2))
+  view.set(head, FILE_HASH_SLICE_SIZE)
+  view.set(head, FILE_HASH_SLICE_SIZE * 2)
+  const headThrice = await computeRollingHash(view)
+  return [headTail, headThrice]
+}
+
+/**
  * 内部统一哈希计算逻辑 (Internal unified hashing logic)
  */
 async function computeRollingHash(view: Uint8Array | null): Promise<string> {

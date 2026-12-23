@@ -2,7 +2,7 @@ import { blockAliasedRemoteMutation } from "./remote_path_guard";
 import { TFile, TAbstractFile, normalizePath, Platform } from "obsidian";
 
 import { ReceiveFileSyncUpdateMessage, FileUploadMessage, FileSyncChunkDownloadMessage, FileDownloadSession, ReceiveMtimeMessage, ReceivePathMessage, SyncEndData } from "../utils/types";
-import { hashContent, hashArrayBuffer, FILE_HASH_THRESHOLD, FileRangeReader, getPluginDir, dump, dumpError, sleep, isPathExcluded, getSafeCtime, isLargeBinarySyncRisk, describeBinarySyncLimit, showSyncNotice, checkAndNotifyCaseConflict, logMemorySnapshot, hashFileAsync, hashFileWithStat, vaultDelete, vaultTrash } from "../utils/helpers";
+import { hashContent, hashArrayBuffer, FILE_HASH_THRESHOLD, FileRangeReader, getPluginDir, dump, dumpError, sleep, isPathExcluded, getSafeCtime, isLargeBinarySyncRisk, describeBinarySyncLimit, showSyncNotice, checkAndNotifyCaseConflict, logMemorySnapshot, hashFileAsync, hashFileWithStat, hashFileLegacyVariants, configAddPathExcluded, vaultDelete, vaultTrash } from "../utils/helpers";
 import { FileCloudPreview } from "../storage/file_cloud_preview";
 import { SyncLogManager } from "./sync_log_manager";
 import { HttpApiService, FileInfoResponse } from "../api/http_api_service";
@@ -148,6 +148,7 @@ const persistDownloadCommits = (plugin: FastSync, commits: Map<string, string>) 
   } catch (e) {
     dumpError("Failed to persist pending download commits", e)
   }
+  scheduleDownloadStateWrite(plugin)
 }
 
 /**
@@ -221,7 +222,83 @@ const persistUnfinishedDownloads = (plugin: FastSync) => {
     } catch (e) {
       dumpError("Failed to persist unfinished downloads", e)
     }
+    scheduleDownloadStateWrite(plugin)
   }, 1000))
+}
+
+// 下载状态文件：localStorage 在 iPad 等设备上会被写满，而 Obsidian 写入失败时不报错，旧值原样留下。
+// 所以写盘标记和未完成下载另存一份到插件目录的文件，写完读回核对；启动时以文件为准。
+// Download state file. localStorage fills up on devices such as iPads, and Obsidian drops a failed write
+// silently, leaving the old value in place. So the write markers and the unfinished downloads are also kept in
+// a file in the plugin folder, read back after each write; at startup the file wins.
+const DOWNLOAD_STATE_FILE = "downloadState.json"
+const DOWNLOAD_STATE_WRITE_DELAY_MS = 5000
+const downloadStateTimers = new WeakMap<FastSync, number>()
+const downloadStateWrites = new WeakMap<FastSync, Promise<void>>()
+const downloadStateLoaded = new WeakSet<FastSync>()
+
+const downloadStatePath = (plugin: FastSync) => normalizePath(`${getPluginDir(plugin)}/${DOWNLOAD_STATE_FILE}`)
+
+const serializeDownloadState = (plugin: FastSync): string => JSON.stringify({
+  version: 1,
+  pendingDownloadCommits: Object.fromEntries(getDownloadCommits(plugin)),
+  unfinishedDownloads: Object.fromEntries(getUnfinishedDownloads(plugin)),
+})
+
+/**
+ * 启动时从插件目录的文件恢复写盘标记和未完成下载；文件不存在或读不了时沿用 localStorage
+ * At startup, restore the write markers and unfinished downloads from the plugin-folder file; fall back to
+ * localStorage when the file is missing or unreadable.
+ */
+export const loadDownloadState = async (plugin: FastSync): Promise<void> => {
+  const path = downloadStatePath(plugin)
+  configAddPathExcluded(path, plugin)
+  downloadStateLoaded.add(plugin)
+  try {
+    const adapter = plugin.app.vault.adapter
+    if (!(await adapter.exists(path))) return
+    const data = JSON.parse(await adapter.read(path)) as { pendingDownloadCommits?: Record<string, string>, unfinishedDownloads?: Record<string, string> }
+    const commits = new Map(Object.entries(data.pendingDownloadCommits || {}))
+    const downloads = new Map(Object.entries(data.unfinishedDownloads || {}))
+    downloadCommits.set(plugin, commits)
+    unfinishedDownloads.set(plugin, downloads)
+    if (commits.size > 0 || downloads.size > 0) dump(`[Crash Recovery] Restored ${commits.size} interrupted download writes and ${downloads.size} unfinished downloads from ${DOWNLOAD_STATE_FILE}`)
+  } catch (e) {
+    dumpError(`Failed to read ${DOWNLOAD_STATE_FILE}; using localStorage`, e)
+  }
+}
+
+const scheduleDownloadStateWrite = (plugin: FastSync, delayMs = DOWNLOAD_STATE_WRITE_DELAY_MS) => {
+  if (!downloadStateLoaded.has(plugin) || downloadStateTimers.has(plugin)) return
+  downloadStateTimers.set(plugin, window.setTimeout(() => {
+    downloadStateTimers.delete(plugin)
+    void flushDownloadState(plugin)
+  }, delayMs))
+}
+
+/**
+ * 立即把下载状态写进文件并读回核对；写入彼此串行 / Write the download state to its file now and read it back; writes run one at a time
+ */
+export const flushDownloadState = (plugin: FastSync): Promise<void> => {
+  if (!downloadStateLoaded.has(plugin)) return Promise.resolve()
+  const timer = downloadStateTimers.get(plugin)
+  if (timer !== undefined) {
+    window.clearTimeout(timer)
+    downloadStateTimers.delete(plugin)
+  }
+  const previous = downloadStateWrites.get(plugin) || Promise.resolve()
+  const next = previous.then(async () => {
+    const path = downloadStatePath(plugin)
+    const data = serializeDownloadState(plugin)
+    try {
+      await plugin.app.vault.adapter.write(path, data)
+      if (await plugin.app.vault.adapter.read(path) !== data) dumpError(`${DOWNLOAD_STATE_FILE} did not read back as written`)
+    } catch (e) {
+      dumpError(`Failed to write ${DOWNLOAD_STATE_FILE}`, e)
+    }
+  })
+  downloadStateWrites.set(plugin, next)
+  return next
 }
 
 const rememberDownload = (plugin: FastSync, path: string, info: UnfinishedDownload) => {
@@ -497,15 +574,37 @@ const keepConflictCopy = async (plugin: FastSync, file: TFile): Promise<string> 
  * If the local file a download would overwrite changed since the last sync and isn't the incoming version,
  * return its current hash; otherwise null.
  */
-const unsyncedLocalHash = async (plugin: FastSync, path: string, incomingHash: string): Promise<string | null> => {
+const unsyncedLocalHash = async (plugin: FastSync, path: string, incoming: { hash: string, size: number, mtime: number }): Promise<string | null> => {
   const base = plugin.fileHashManager.getPathHash(path)
   if (base === null) return null
   const stat = await plugin.app.vault.adapter.stat(path)
   if (!stat) return null
+  // 大小和修改时间都和要下载的版本一样：本机已经是这个版本 / Same size and mtime as the incoming version: already that version
+  if (incoming.mtime > 0 && stat.size === incoming.size && stat.mtime === incoming.mtime) return null
+  const syncedMtime = plugin.lastSyncMtime.get(path)
+  if (syncedMtime !== undefined && syncedMtime === stat.mtime) return null
   let hash = plugin.fileHashManager.getValidHash(path, stat.mtime, stat.size)
   if (hash === null) hash = (await hashFileWithStat(plugin.app, path)).hash
-  if (hash === base || (incomingHash && hash === incomingHash)) return null
+  if (hash === base || (incoming.hash && hash === incoming.hash)) return null
+  // 旧记录可能是旧算法算的：用旧算法再算一次，相同就说明内容没变，不是冲突
+  // The record may come from an older hash algorithm: if the old algorithm gives the same value, nothing changed
+  if (await matchesLegacyHash(plugin, path, [base, incoming.hash])) return null
   return hash
+}
+
+/**
+ * 用旧版算法重算大文件的哈希，看是否等于给定的任一值 / Recompute a large file's legacy hashes and compare them
+ */
+const matchesLegacyHash = async (plugin: FastSync, path: string, candidates: Array<string | null | undefined>): Promise<boolean> => {
+  const wanted = candidates.filter((c): c is string => !!c)
+  if (wanted.length === 0) return false
+  try {
+    const variants = await hashFileLegacyVariants(plugin.app, path)
+    return variants.some(v => wanted.includes(v))
+  } catch (e) {
+    dump(`Legacy hash check skipped: ${path}`, e instanceof Error ? e.message : String(e))
+    return false
+  }
 }
 
 // 上传中的文件追踪，用于删除时取消上传
@@ -710,6 +809,10 @@ export const sweepStalledDownloadSessions = async (plugin: FastSync, idleMs = DO
   lastDownloadSweepAt = now
   const stalled: Array<[string, FileDownloadSession]> = []
   for (const [key, session] of plugin.fileDownloadSessions) {
+    // 写入阶段可能远超闲置期（iPad 上写 200 MB 要两分钟以上），此时删掉分片会让写入中途断掉
+    // The write phase can outlast the idle limit (over two minutes for 200 MB on an iPad); deleting the
+    // chunks then would cut the write off halfway.
+    if (session.committing) continue
     if (session.lastActivityAt !== undefined && now - session.lastActivityAt > idleMs) stalled.push([key, session])
   }
   for (const [key, session] of stalled) {
@@ -2249,6 +2352,7 @@ const handleFileChunkDownloadComplete = async function (session: FileDownloadSes
   const slotKey = session.initialSlotKey || `download_${session.path}`;
   const normalizedPath = normalizePath(session.path)
   const commit: { marked: boolean, wrote: boolean, previous?: DownloadCommitMeta | null } = { marked: false, wrote: false }
+  session.committing = true
   try {
     if (isLargeBinarySyncRisk(session.size, plugin)) {
       dump(`Skip assembling large downloaded attachment (${describeBinarySyncLimit(plugin)} limit): ${session.path}`, session.size)
@@ -2314,7 +2418,7 @@ const handleFileChunkDownloadComplete = async function (session: FileDownloadSes
       // so another device's version doesn't silently replace it.
       const existing = hadMarker ? null : plugin.app.vault.getFileByPath(normalizedPath)
       if (existing) {
-        const localHash = await unsyncedLocalHash(plugin, normalizedPath, session.contentHash || "")
+        const localHash = await unsyncedLocalHash(plugin, normalizedPath, { hash: session.contentHash || "", size: session.size, mtime: session.mtime })
         if (localHash !== null && keptConflictCopies.get(normalizedPath) !== `${session.contentHash}|${localHash}`) {
           const copyPath = await keepConflictCopy(plugin, existing)
           keptConflictCopies.set(normalizedPath, `${session.contentHash}|${localHash}`)
@@ -2341,6 +2445,9 @@ const handleFileChunkDownloadComplete = async function (session: FileDownloadSes
         ...(before && (!commit.previous || commit.previous.intact) && { before }),
       })
       commit.marked = true
+      // 大文件写入要很久，中途被打断就会留下残缺文件：先确认标记已经落盘再动笔
+      // A large file takes long to write and an interruption leaves it truncated: make sure the marker is on disk first
+      if (session.size >= STREAM_COMMIT_MIN_BYTES) await flushDownloadState(plugin)
       try {
         if (completeFile) {
           const file = plugin.app.vault.getFileByPath(normalizedPath)
@@ -2432,6 +2539,7 @@ const handleFileChunkDownloadComplete = async function (session: FileDownloadSes
     }
     await cleanupFileDownloadSession(plugin, session, true)
   } finally {
+    session.committing = false
     getActiveCommitPaths(plugin).delete(normalizedPath)
     plugin.concurrencyLimiter.releaseSlot(slotKey)
   }

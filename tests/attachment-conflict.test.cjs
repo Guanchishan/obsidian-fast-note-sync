@@ -8,12 +8,12 @@ const source=fs.readFileSync(path.join(root,'src/lib/sync/operator_file.ts'),'ut
 const transpiled=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText;
 const noop=()=>{};
 class TFile{constructor(p,bytes,mtime){this.path=p;this.bytes=bytes;this.stat={size:bytes.length,ctime:1,mtime};}}
-let serverInfo=null,serverError=null,localHash=null;
+let serverInfo=null,serverError=null,localHash=null,legacy=[];
 class HttpApiService{constructor(){}async getFileInfo(){if(serverError)throw serverError;return serverInfo;}}
 const logs=[];
 const helpers={dump:noop,dumpError:noop,isLargeBinarySyncRisk:()=>false,isPathExcluded:()=>false,checkAndNotifyCaseConflict:()=>false,
  hashArrayBuffer:async b=>'h'+new Uint8Array(b)[0],getPluginDir:()=>'.obsidian/plugins/fns',logMemorySnapshot:noop,hashContent:p=>String(p.length),
- hashFileWithStat:async(_app,p)=>({hash:localHash,mtime:900,size:1}),hashFileAsync:async()=>localHash,getSafeCtime:()=>1,sleep:async()=>{}};
+ hashFileWithStat:async(_app,p)=>({hash:localHash,mtime:900,size:1}),hashFileAsync:async()=>localHash,getSafeCtime:()=>1,sleep:async()=>{},hashFileLegacyVariants:async()=>legacy,configAddPathExcluded:noop};
 const m={exports:{}};
 vm.runInNewContext(transpiled,{module:m,exports:m.exports,console,Uint8Array,ArrayBuffer,Map,Set,Date,JSON,AbortController,
  window:{setTimeout:()=>1,clearTimeout:noop},require:id=>{
@@ -75,5 +75,24 @@ function fixture(p){
   assert.equal(f.copies.length,expectCopy?1:0,name+': copy');
   if(expectCopy){assert.match(f.copies[0],conflictName);assert.deepEqual(f.files.get(f.copies[0]).bytes,[2],'the copy holds the local version');}
   assert.deepEqual(f.files.get('pic.png').bytes,[3],name+': server version written');}
+ // 5. Download side, old-algorithm records (2.4.0.10 made needless copies of big recordings this way):
+ // the local file is the server's version, but its new-algorithm hash matches neither the stored base nor the server.
+ for(const [name,stat,variants] of [['same size and mtime as the server',{mtime:60},[]],['legacy hash equals the base',{mtime:900},['hOLD']],['legacy hash equals the server',{mtime:900},['h4']]]){
+  const f=fixture('rec.mp4');const file=new TFile('rec.mp4',[2],stat.mtime);f.files.set('rec.mp4',file);f.synced.set('rec.mp4','hOLD');localHash='hNEW';legacy=variants;
+  f.plugin.lastSyncMtime=new Map();
+  const s={commitGuard:await m.exports.testCapture(f.plugin,'rec.mp4'),path:'rec.mp4',sessionId:'b',contentHash:'h4',ctime:1,mtime:60,lastTime:1000,size:1,totalChunks:1,chunks:new Map([[0,Uint8Array.from([3]).buffer]]),pageIndex:1};
+  f.plugin.fileDownloadSessions.set('b',s);
+  await m.exports.testComplete(s,f.plugin);
+  assert.equal(f.copies.length,0,name+': no conflict copy');
+  assert.deepEqual(f.files.get('rec.mp4').bytes,[3],name+': server version written');}
+ legacy=[];
+ // A real local change on a big file is still kept.
+ {const f=fixture('rec.mp4');f.files.set('rec.mp4',new TFile('rec.mp4',[2],900));f.synced.set('rec.mp4','hOLD');localHash='hNEW';legacy=['hOTHER'];
+  f.plugin.lastSyncMtime=new Map();
+  const s={commitGuard:await m.exports.testCapture(f.plugin,'rec.mp4'),path:'rec.mp4',sessionId:'c',contentHash:'h4',ctime:1,mtime:60,lastTime:1000,size:1,totalChunks:1,chunks:new Map([[0,Uint8Array.from([3]).buffer]]),pageIndex:1};
+  f.plugin.fileDownloadSessions.set('c',s);
+  await m.exports.testComplete(s,f.plugin);
+  assert.equal(f.copies.length,1,'real change: copy kept');}
+ legacy=[];
  console.log('attachment conflict tests passed');
 })().catch(e=>{console.error(e);process.exitCode=1;});

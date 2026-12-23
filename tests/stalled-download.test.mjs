@@ -62,4 +62,17 @@ assert.equal(await sweepStalledDownloadSessions(plugin, 0, now + 1000), 0);
   assert.deepEqual(done, [['file', 7]]);
   assert.equal(p2.fileSyncTasks.failed, 1);
 }
+
+// A session whose chunks are all in and that is being written must not be failed, however long the write takes
+{
+  const rel = [];
+  const p3 = { ...plugin, fileSyncTasks: { failed: 0 },
+    fileDownloadSessions: new Map([['w', { path: 'big.wav', sessionId: 'w', totalChunks: 401, size: 1, pageIndex: 1,
+      tempDir: '.plugin/temp-chunks/w', downloadedChunks: new Set(), lastActivityAt: now, committing: true }]]),
+    concurrencyLimiter: { releaseSlot: key => rel.push(key) } };
+  assert.equal(await sweepStalledDownloadSessions(p3, 120000, now + 400000), 0);
+  assert.equal(p3.fileDownloadSessions.size, 1);
+  assert.deepEqual(rel, []);
+  assert.equal(p3.fileSyncTasks.failed, 0);
+}
 console.log('stalled download watchdog tests passed');
