@@ -597,12 +597,12 @@ const getPersistedMarker = (store, filePath) => {
     assert.equal(operatorFile.hasPendingDownloadCommit(fx.plugin, "rec.m4a"), false, "no marker when nothing was written");
   });
 
-  // 11. 移动端 mtime 更新跳过大文件重写；小文件与桌面端保持不变
-  // Mobile mtime update: large file is not rewritten; small file and desktop still are.
+  // 11. 移动端 mtime 更新不重写任何大小的文件；桌面端保持不变
+  // Mobile mtime update: no file is rewritten, whatever its size; desktop still sets the times.
   await runGroup(
     11,
-    "Mobile mtime update: large file is not rewritten; small file and desktop still are",
-    "移动端 mtime 更新跳过大文件重写；小文件与桌面端保持不变",
+    "Mobile mtime update: no file is rewritten, whatever its size; desktop still sets the times",
+    "移动端 mtime 更新不重写任何大小的文件；桌面端保持不变",
     async () => {
     Platform.isMobile = true;
 
@@ -619,7 +619,8 @@ const getPersistedMarker = (store, filePath) => {
       { path: "rec.m4a", mtime: 7000, ctime: 1, lastTime: 10 },
       mobileSmall.plugin,
     );
-    assert.deepEqual(mobileSmall.writes.map((w) => w.kind), ["modify"], "small file still rewritten");
+    assert.equal(mobileSmall.writes.length, 0, "small file not rewritten on mobile either");
+    assert.equal(mobileSmall.plugin.lastSyncMtime.get("rec.m4a"), 7000);
 
     Platform.isMobile = false;
 

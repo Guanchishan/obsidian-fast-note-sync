@@ -1028,6 +1028,17 @@ export const fileModify = async function (file: TAbstractFile, plugin: FastSync,
         logMemorySnapshot(`after modify hash ${file.path}`)
       }
 
+      // 内容和上次同步的一样，只是修改时间变了：没有要上传的。服务端对这种询问不回带路径的消息，
+      // 并发槽位要等 60 秒超时才放出，还会重试两次，期间整个下载队列都动不了。
+      // Same content as last synced, only the mtime moved: nothing to upload. The server answers such a
+      // check without a path, so the slot was only freed by the 60 s timeout (plus two retries), and the
+      // whole download queue waited behind it.
+      if (!forceCheck && contentHash === baseHash) {
+        plugin.fileHashManager.setFileHash(file.path, contentHash, stat.mtime, stat.size)
+        dump(`File modify intercepted (content unchanged): ${file.path}`)
+        return
+      }
+
       // 本机确实改过时，先确认服务端没被别的设备改过，否则不覆盖
       // When this device really changed the file, first make sure no other device changed the server's version
       if (baseHash !== null && contentHash !== baseHash && !plugin.settings.cloudPreviewEnabled) {
@@ -1938,7 +1949,11 @@ export const receiveFileSyncMtime = async function (data: ReceiveMtimeMessage, p
       // On mobile, setting mtime means rewriting the whole file; for >= 5 MiB Obsidian truncates first and
       // then appends, so being killed mid-way leaves a truncated file, and the full file is written for
       // nothing. Only record the sync state instead of rewriting.
-      if (isLargeBinarySyncRisk(file.stat.size, plugin) || (Platform.isMobile && file.stat.size >= STREAM_COMMIT_MIN_BYTES)) {
+      // 手机端任何大小都不为改时间重写：重写后 iOS 记下的时间和服务端的对不上，下次全盘同步又会被要求改一次，
+      // 而重写本身还会触发修改事件、白白写盘。
+      // On mobile never rewrite a file only to set its mtime, whatever its size: the time iOS records after the
+      // rewrite does not match the server's, so every full sync asked again, and each rewrite fired a modify event.
+      if (isLargeBinarySyncRisk(file.stat.size, plugin) || Platform.isMobile) {
         dump(`Skip binary mtime rewrite for large attachment: ${normalizedPath}`, file.stat.size)
         plugin.lastSyncMtime.set(data.path, data.mtime)
         if (data.lastTime && data.lastTime > Number(plugin.localStorageManager.getMetadata("lastFileSyncTime"))) {
