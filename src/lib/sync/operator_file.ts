@@ -235,6 +235,7 @@ const DOWNLOAD_STATE_FILE = "downloadState.json"
 const DOWNLOAD_STATE_WRITE_DELAY_MS = 5000
 const downloadStateTimers = new WeakMap<FastSync, number>()
 const downloadStateWrites = new WeakMap<FastSync, Promise<void>>()
+const downloadStateQueuedWrites = new WeakMap<FastSync, Promise<void>>()
 const downloadStateLoaded = new WeakSet<FastSync>()
 
 const downloadStatePath = (plugin: FastSync) => normalizePath(`${getPluginDir(plugin)}/${DOWNLOAD_STATE_FILE}`)
@@ -286,8 +287,15 @@ export const flushDownloadState = (plugin: FastSync): Promise<void> => {
     window.clearTimeout(timer)
     downloadStateTimers.delete(plugin)
   }
+  // 已有一次写入排队但还没开始：它开始时才读取状态，会把这次的变更一起写进去，直接等它即可。
+  // 这样大量下载同时登记时，文件只写几次，而不是每个下载写一次
+  // A write is queued but not started yet: it reads the state only when it starts, so it already covers this
+  // change. Many downloads registered at once thus cost a few writes, not one per download
+  const queued = downloadStateQueuedWrites.get(plugin)
+  if (queued) return queued
   const previous = downloadStateWrites.get(plugin) || Promise.resolve()
   const next = previous.then(async () => {
+    downloadStateQueuedWrites.delete(plugin)
     const path = downloadStatePath(plugin)
     const data = serializeDownloadState(plugin)
     try {
@@ -298,14 +306,21 @@ export const flushDownloadState = (plugin: FastSync): Promise<void> => {
     }
   })
   downloadStateWrites.set(plugin, next)
+  downloadStateQueuedWrites.set(plugin, next)
   return next
 }
 
-const rememberDownload = (plugin: FastSync, path: string, info: UnfinishedDownload) => {
+const rememberDownload = (plugin: FastSync, path: string, info: UnfinishedDownload): Promise<void> => {
   const normalizedPath = normalizePath(path)
   const stat = plugin.app.vault.getFileByPath(normalizedPath)?.stat
   getUnfinishedDownloads(plugin).set(normalizedPath, JSON.stringify({ ...info, localSize: stat?.size, localMtime: stat?.mtime }))
   persistUnfinishedDownloads(plugin)
+  // 下载期间 App 随时可能被杀（不论文件大小）：登记先写进状态文件再开始下载，不等合并写入的计时器（1 秒 + 5 秒）。
+  // 同时登记的多个下载合并成一次写入
+  // The app can be killed at any moment during a download, whatever the file's size: the entry reaches the state
+  // file before the download starts instead of waiting for the batched write timers (1 s + 5 s). Downloads
+  // registered together share one write
+  return flushDownloadState(plugin)
 }
 
 const forgetDownload = (plugin: FastSync, path: string) => {
@@ -319,7 +334,7 @@ const moveUnfinishedDownload = (plugin: FastSync, oldPath: string, newPath: stri
   const raw = getUnfinishedDownloads(plugin).get(normalizePath(oldPath))
   if (!raw) return
   forgetDownload(plugin, oldPath)
-  rememberDownload(plugin, newPath, JSON.parse(raw) as UnfinishedDownload)
+  void rememberDownload(plugin, newPath, JSON.parse(raw) as UnfinishedDownload)
 }
 
 /**
@@ -1721,7 +1736,7 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
     }
   }
 
-  rememberDownload(plugin, data.path, { size: data.size, mtime: data.mtime, ctime: data.ctime, contentHash: data.contentHash, ...retry })
+  await rememberDownload(plugin, data.path, { size: data.size, mtime: data.mtime, ctime: data.ctime, contentHash: data.contentHash, ...retry })
 
   // 等待并发槽位，防止大量并发下载导致内存耗尽
   const slotKey = `download_${data.path}`

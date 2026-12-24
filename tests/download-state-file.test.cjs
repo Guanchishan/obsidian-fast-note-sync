@@ -23,7 +23,7 @@ const excluded = [];
 const load = () => {
   const mod = { exports: {} };
   vm.runInNewContext(code, {
-    module: mod, exports: mod.exports, console, Uint8Array, ArrayBuffer, Map, Set, JSON, Promise,
+    module: mod, exports: mod.exports, console, Uint8Array, ArrayBuffer, Map, Set, JSON, Promise, setImmediate,
     window: { setTimeout: (fn) => { timers.push(fn); return timers.length; }, clearTimeout: noop },
     require: (id) => {
       if (id === "obsidian") return { TFile: class {}, normalizePath: (p) => p, Platform: { isMobile: true } };
@@ -114,5 +114,43 @@ const makePlugin = (ls) => ({
     await ops.loadDownloadState(plugin);
     assert.ok(ops.testUnfinished(plugin).has("b.wav"));
   }
+  // 6. App killed seconds after a download starts, before any timer fires: the entry is already on disk,
+  //    whatever the file's size
+  {
+    disk.clear();
+    timers = [];
+    const ops = load();
+    const plugin = makePlugin({});
+    await ops.loadDownloadState(plugin);
+    await ops.testRemember(plugin, "FNS-test4.wav", { size: 209715244, mtime: 1, ctime: 1, contentHash: "h" });
+    await ops.testRemember(plugin, "small.png", { size: 1000, mtime: 1, ctime: 1, contentHash: "s" });
+    // no runTimers(): the app is gone
+    const restarted = load();
+    const plugin2 = makePlugin({});
+    await restarted.loadDownloadState(plugin2);
+    assert.ok(restarted.testUnfinished(plugin2).has("FNS-test4.wav"), "large download survives an early kill");
+    assert.ok(restarted.testUnfinished(plugin2).has("small.png"), "small download survives an early kill");
+    timers = [];
+  }
+
+  // 7. Many downloads registered at once share a few writes, and every one of them is on disk
+  {
+    disk.clear();
+    timers = [];
+    let writes = 0;
+    const write = adapter.write;
+    adapter.write = async (p, d) => { writes++; await new Promise((r) => setImmediate(r)); return write(p, d); };
+    const ops = load();
+    const plugin = makePlugin({});
+    await ops.loadDownloadState(plugin);
+    await Promise.all(Array.from({ length: 500 }, (_, i) =>
+      ops.testRemember(plugin, `f${i}.png`, { size: 1000, mtime: 1, ctime: 1, contentHash: String(i) })));
+    adapter.write = write;
+    const saved = JSON.parse(disk.get(file)).unfinishedDownloads;
+    assert.equal(Object.keys(saved).length, 500, "all entries written");
+    assert.ok(writes <= 3, `writes coalesced (${writes})`);
+    timers = [];
+  }
+
   console.log("download state file tests passed");
 })().catch((e) => { console.error(e); process.exitCode = 1; });
