@@ -71,6 +71,7 @@ vm.runInNewContext(transpiled, {
   Number,
   String,
   Math,
+  AbortController,
   window: {
     setTimeout: () => 1,
     clearTimeout: noop,
@@ -85,6 +86,7 @@ vm.runInNewContext(transpiled, {
     }
     if (id === "../utils/helpers") return helpers;
     if (id === "./remote_path_guard") return { blockAliasedRemoteMutation: () => false };
+    if (id.includes("http_api_service")) return { HttpApiService: class { async getFileInfo() { return null; } } };
     if (id.includes("sync_log_manager")) {
       return {
         SyncLogManager: {

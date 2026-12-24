@@ -552,6 +552,49 @@ const findUploadConflict = async (plugin: FastSync, path: string, baseHash: stri
   }
 }
 
+// 写入被打断时，Obsidian 移动端和分片下载都会留下 512 KiB 整数倍大小的残缺文件。上次的「写到一半」标记若没存住
+// （例如 localStorage 已满），这种残缺文件看起来就像本机改过的文件。
+// An interrupted write leaves a truncated file whose size is a whole multiple of 512 KiB (Obsidian mobile and
+// chunked downloads both write in such steps). If the "write in progress" marker was lost (e.g. localStorage
+// was full), such a leftover looks like a local change.
+const TRUNCATION_STEP_BYTES = 512 * 1024
+
+/**
+ * 本地文件像是被打断的下载留下的残缺文件：大小是 512 KiB 的整数倍，而服务端同一路径的版本更大。
+ * 返回服务端版本（应重新下载）、null（不像残缺文件）或 "unknown"（查不到服务端，这次先不上传）。
+ * The local file looks like the leftover of an interrupted download: its size is a whole multiple of 512 KiB
+ * and the server's version at the same path is larger. Returns the server's version (download it again),
+ * null (not a leftover) or "unknown" (the server could not be asked; don't upload this time).
+ */
+export const findTruncatedLeftover = async (plugin: FastSync, path: string, size: number): Promise<FileInfoResponse | null | "unknown"> => {
+  if (size < TRUNCATION_STEP_BYTES || size % TRUNCATION_STEP_BYTES !== 0) return null
+  const controller = new AbortController()
+  const timer = window.setTimeout(() => controller.abort(), FILE_CONFLICT_CHECK_TIMEOUT_MS)
+  try {
+    const info = await new HttpApiService(plugin).getFileInfo(path, controller.signal)
+    if (!info || info.isRecycle === true || info.path !== path) return null
+    return typeof info.size === "number" && info.size > size ? info : null
+  } catch (e) {
+    dump(`Truncation check could not reach the server: ${path}`, e instanceof Error ? e.message : String(e))
+    return "unknown"
+  } finally {
+    window.clearTimeout(timer)
+  }
+}
+
+const requestServerVersion = async (plugin: FastSync, path: string, server: FileInfoResponse) => {
+  await receiveFileSyncUpdate({
+    vault: plugin.settings.vault,
+    path,
+    pathHash: hashContent(path),
+    contentHash: server.contentHash,
+    size: server.size,
+    mtime: server.mtime,
+    ctime: server.ctime || 0,
+    lastTime: 0,
+  }, plugin)
+}
+
 /**
  * 把本机版本另存为冲突副本；成功返回副本路径
  * Keep the local version as a conflict copy and return its path.
@@ -581,6 +624,8 @@ const unsyncedLocalHash = async (plugin: FastSync, path: string, incoming: { has
   if (!stat) return null
   // 大小和修改时间都和要下载的版本一样：本机已经是这个版本 / Same size and mtime as the incoming version: already that version
   if (incoming.mtime > 0 && stat.size === incoming.size && stat.mtime === incoming.mtime) return null
+  // 被打断的下载留下的残缺文件，不是用户的修改，不必另存 / A truncated leftover is not the user's change; no copy
+  if (stat.size >= TRUNCATION_STEP_BYTES && stat.size % TRUNCATION_STEP_BYTES === 0 && stat.size < incoming.size) return null
   const syncedMtime = plugin.lastSyncMtime.get(path)
   if (syncedMtime !== undefined && syncedMtime === stat.mtime) return null
   let hash = plugin.fileHashManager.getValidHash(path, stat.mtime, stat.size)
@@ -928,6 +973,17 @@ export const fileModify = async function (file: TAbstractFile, plugin: FastSync,
     return
   }
 
+  // 像是被打断的下载留下的残缺文件：不上传，改为重新下载服务端版本
+  // Looks like the leftover of an interrupted download: don't upload it, download the server's version again
+  const leftover = await findTruncatedLeftover(plugin, file.path, file.stat.size)
+  if (leftover === "unknown") return
+  if (leftover) {
+    dump(`Skip file modify: looks like a truncated download (${file.stat.size} of ${leftover.size} bytes): ${file.path}`)
+    SyncLogManager.getInstance().addLog('send', 'FileUploadSkipped', `This file looks cut off (${file.stat.size} of ${leftover.size} bytes); the server's version is downloaded instead of uploading it`, 'success', file.path)
+    await requestServerVersion(plugin, file.path, leftover)
+    return
+  }
+
   let conflictDownload: FileInfoResponse | null = null
   await plugin.lockManager.withLock(file.path, async () => {
     plugin.addIgnoredFile(file.path)
@@ -1254,6 +1310,23 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
     dump(`Skip file upload for large attachment (${describeBinarySyncLimit(plugin)} limit): ${data.path}`, file.stat.size)
     notifyLargeFileSkipped(plugin, data.path, file.stat.size, `Fast Note Sync skipped large file upload: ${data.path}`)
     plugin.recordSyncCompleted('file', data.pageIndex)
+    return
+  }
+
+  // 服务端要求上传的文件若像是被打断的下载留下的残缺文件，不上传，改为重新下载服务端版本
+  // If the file the server asks for looks like the leftover of an interrupted download, don't upload it;
+  // download the server's version again instead
+  const leftover = await findTruncatedLeftover(plugin, data.path, file.stat.size)
+  if (leftover) {
+    const server = leftover === "unknown" ? null : leftover
+    if (server) {
+      dump(`Skip file upload: looks like a truncated download (${file.stat.size} of ${server.size} bytes): ${data.path}`)
+      SyncLogManager.getInstance().addLog('send', 'FileUploadSkipped', `This file looks cut off (${file.stat.size} of ${server.size} bytes); the server's version is downloaded instead of uploading it`, 'success', data.path)
+    }
+    sessionIdToPathMap.delete(data.sessionId)
+    if (pathToSessionIdMap.get(data.path) === data.sessionId) pathToSessionIdMap.delete(data.path)
+    plugin.recordSyncCompleted('file', data.pageIndex)
+    if (server) await requestServerVersion(plugin, data.path, server)
     return
   }
 
