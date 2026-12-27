@@ -1,7 +1,7 @@
 import { Plugin, Platform, addIcon, normalizePath } from "obsidian";
 
 import { dump, dumpError, checkAndNotifyCaseConflict, setLogEnabled, isPathMatch, parseRules, stringifyRules, getPluginDir, showSyncNotice, loadApiToken, saveApiToken, loadApiUrl, saveApiUrl, loadVault, saveVault, loadAutoRedirect, saveAutoRedirect, loadWsPreProbe, saveWsPreProbe, obfuscateToken } from "./lib/utils/helpers";
-import { clearAllTempChunks, abortAllFileOperations, resetFileOperations } from "./lib/sync/operator_file";
+import { clearAllTempChunks, abortAllFileOperations, resetFileOperations, loadDownloadState, flushDownloadState } from "./lib/sync/operator_file";
 import { SettingTab, PluginSettings, DEFAULT_SETTINGS } from "./setting";
 import { SyncLogView, SYNC_LOG_VIEW_TYPE } from "./views/sync-log-view";
 import { ShareIndicatorManager } from "./lib/ui/share_indicator_manager";
@@ -1190,6 +1190,10 @@ export default class FastSync extends Plugin {
       }
       await Promise.all(initPromises)
 
+      // Unfinished downloads and write markers: the plugin-folder file wins (localStorage may be full).
+      // 未完成下载和写盘标记：以插件目录里的文件为准（localStorage 可能已满）。
+      await loadDownloadState(this)
+
       // Crash recovery: restore persisted pending Maps, filtering out paths that no longer exist locally.
       // 崩溃恢复：从 localStorage 恢复持久化的 pending Map，过滤本地已不存在的路径。
       const allFiles = this.app.vault.getAllLoadedFiles()
@@ -1321,6 +1325,7 @@ export default class FastSync extends Plugin {
     this.fileHashManager?.flush()
     this.configHashManager?.flush()
     this.folderSnapshotManager?.flush()
+    void flushDownloadState(this)
     // Unregister file events and disconnect services.
     // 取消注册文件事件。
     void this.reloadServices(false)

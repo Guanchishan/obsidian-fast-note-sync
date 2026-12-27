@@ -401,7 +401,14 @@ async function receiveSyncEndWrapper(
   if (type === "note") {
     plugin.fileHashManager.removeFileHashes(plugin.pendingDeleteNotePaths);
     plugin.pendingDeleteNotePaths.clear();
-    plugin.fileHashManager.setFileHashes(plugin.pendingNoteModifies, (path) => plugin.app.vault.getFileByPath(path)?.stat);
+    // Pair each pending hash only with the stat of the content it was computed from: a note edited after it was
+    // sent must not look unchanged (fork 2.4.0.x)
+    // 每个待确认哈希只与算出它的那份内容的状态配对：发出后又改过的笔记不能被当作没变（fork 2.4.0.x）
+    plugin.fileHashManager.setFileHashes(plugin.pendingNoteModifies, (path) => {
+      const sent = plugin.syncState.sentNoteStats?.get(path);
+      return sent?.hash === plugin.pendingNoteModifies.get(path) ? sent : null;
+    });
+    plugin.syncState.sentNoteStats?.clear();
     plugin.pendingNoteModifies.clear();
     plugin.localStorageManager.clearPending("pendingNoteModifies");
     commitScannedHashes(plugin.scannedNoteHashes, (m) => plugin.fileHashManager.bulkSetFromScanned(m));

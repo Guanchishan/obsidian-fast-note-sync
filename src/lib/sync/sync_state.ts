@@ -318,6 +318,12 @@ export class SyncState {
    */
   announcedUploadHashes = new Map<string, string>();
   /**
+   * The mtime and size that belong to each note hash sent this round, so the hashes still pending when the round
+   * ends are cached only with the stat of the content they were computed from (fork 2.4.0.x).
+   * 本轮发出的每个笔记哈希所对应的修改时间和大小：轮次结束时仍待确认的哈希只与算出它的那份内容的状态配对（fork 2.4.0.x）。
+   */
+  sentNoteStats = new Map<string, { hash: string; mtime: number; size: number }>();
+  /**
    * Paths pending SettingDeleteAck.
    * 待服务端 SettingDeleteAck 确认的路径集合。
    */

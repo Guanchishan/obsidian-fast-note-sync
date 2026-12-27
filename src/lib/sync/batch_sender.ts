@@ -477,6 +477,7 @@ export async function dispatchSyncRequests(
         () => {
           for (const note of noteData.notes) {
             plugin.pendingNoteModifies.set(note.path, note.contentHash);
+            plugin.syncState.sentNoteStats?.set(note.path, { hash: note.contentHash, mtime: note.mtime, size: note.size });
           }
           plugin.localStorageManager.savePending("pendingNoteModifies", plugin.pendingNoteModifies);
         },

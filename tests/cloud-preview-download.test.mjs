@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { loadTsModule } from './helpers/load_ts.mjs';
 const module = { exports: loadTsModule('src/lib/sync/operator_file.ts', {
   fallbackEmpty: true,
+  globals: { window: { setTimeout: () => 1, clearTimeout: () => {} } },
   mocks: id => {
     if (id === 'obsidian') return { normalizePath: p => p, Platform: { isMobile: false } };
     if (id.includes('file_cloud_preview')) return { FileCloudPreview: { isRestrictedType: ext => ['.pdf', '.png'].includes(ext) } };
@@ -19,7 +20,7 @@ for (const initialized of [false, true]) {
       app: { vault: { getFileByPath: () => null } },
       settings: { syncEnabled: true, cloudPreviewEnabled: true, cloudPreviewTypeRestricted: restricted },
       pendingFileDeleteAcks: new Map(),
-      localStorageManager: { getMetadata: () => initialized },
+      localStorageManager: { getMetadata: () => initialized, loadPending: () => new Map() },
       recordSyncCompleted: () => completed++,
       fileDownloadSessions: new Map(),
       totalFilesToDownload: 0,
@@ -40,7 +41,7 @@ const plugin = {
   recordSyncCompleted: () => completed++,
   fileDownloadSessions: new Map(), totalFilesToDownload: 0,
   websocket: { SendMessage: async () => { sends++; } },
-  localStorageManager: { getMetadata: () => false },
+  localStorageManager: { getMetadata: () => false, loadPending: () => new Map() },
   concurrencyLimiter: { waitForSlot: async () => { plugin.settings.cloudPreviewEnabled = true; return true; }, releaseSlot: () => released++ },
 };
 await module.exports.receiveFileSyncUpdate({ path: 'queued.pdf', pageIndex: 1 }, plugin);

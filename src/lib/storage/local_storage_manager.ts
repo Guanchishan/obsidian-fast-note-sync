@@ -159,7 +159,7 @@ export class LocalStorageManager {
      * @param field Pending map field name / pending Map 字段名
      * @param map Map of pending entries to persist / 待持久化的 pending 映射
      */
-    savePending(field: 'pendingNoteModifies' | 'pendingUploadHashes' | 'pendingConfigModifies' | 'pendingDownloadCommits', map: Map<string, string>): void {
+    savePending(field: 'pendingNoteModifies' | 'pendingUploadHashes' | 'pendingConfigModifies' | 'pendingDownloadCommits' | 'unfinishedDownloads', map: Map<string, string>): void {
         try {
             this.write(this.getInternalKey(field), JSON.stringify(Object.fromEntries(map)));
         } catch (e) {
@@ -173,7 +173,7 @@ export class LocalStorageManager {
      * @param field Pending map field name / pending Map 字段名
      * @returns Loaded pending entries map / 加载得到的 pending 映射
      */
-    loadPending(field: 'pendingNoteModifies' | 'pendingUploadHashes' | 'pendingConfigModifies' | 'pendingDownloadCommits'): Map<string, string> {
+    loadPending(field: 'pendingNoteModifies' | 'pendingUploadHashes' | 'pendingConfigModifies' | 'pendingDownloadCommits' | 'unfinishedDownloads'): Map<string, string> {
         try {
             const raw = this.read(this.getInternalKey(field));
             if (!raw) return new Map();
@@ -190,7 +190,7 @@ export class LocalStorageManager {
      * 清除 localStorage 中的 pending 持久化数据。
      * @param field Pending map field name / pending Map 字段名
      */
-    clearPending(field: 'pendingNoteModifies' | 'pendingUploadHashes' | 'pendingConfigModifies' | 'pendingDownloadCommits'): void {
+    clearPending(field: 'pendingNoteModifies' | 'pendingUploadHashes' | 'pendingConfigModifies' | 'pendingDownloadCommits' | 'unfinishedDownloads'): void {
         const key = this.getInternalKey(field);
         this.plugin.app.saveLocalStorage(key, null);
     }

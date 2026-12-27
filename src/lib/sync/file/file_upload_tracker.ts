@@ -85,6 +85,17 @@ export class FileUploadTracker implements SyncLifecycleParticipant {
   }
 
   /**
+   * Forget an upload session that will not be used (the path is mapped to it only if it is still the latest).
+   * 注销不会使用的上传会话（仅当它仍是该路径的最新会话时才解除路径映射）。
+   * @param path File path / 文件路径
+   * @param sessionId Upload session ID / 上传会话 ID
+   */
+  forgetSession(path: string, sessionId: string): void {
+    this.sessionIdToPath.delete(sessionId);
+    if (this.pathToSessionId.get(path) === sessionId) this.pathToSessionId.delete(path);
+  }
+
+  /**
    * Check whether a session ID is currently registered.
    * 检查指定会话 ID 是否已注册。
    * @param sessionId Upload session ID / 上传会话 ID

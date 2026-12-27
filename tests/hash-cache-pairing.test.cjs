@@ -76,6 +76,25 @@ function fixture(name, text) {
 }
 
 (async () => {
+  { // 等待确认期间笔记又改了：新内容不得带着旧哈希上传 / Edited before the Ack: the new content must not be sent with the old hash
+    const f = fixture("a.md", "first");
+    await notes.noteModify(f.file, f.plugin);
+    f.edit("second", 200);
+    await notes.receiveNoteModifyAck({ path: "a.md" }, f.plugin);
+    assert.equal(f.base.get("a.md"), hash("first"));
+    assert.equal(f.valid("a.md"), null, "the old hash is not taken for the new content");
+    await notes.noteModify(f.file, f.plugin);
+    assert.deepEqual([f.sent[1][1].content, f.sent[1][1].contentHash], ["second", hash("second")]);
+    await notes.receiveNoteModifyAck({ path: "a.md" }, f.plugin);
+    assert.equal(f.valid("a.md"), hash("second"), "unchanged since it was sent: cached");
+  }
+  { // 已有的错误缓存（旧版留下）不再外传 / A wrong cache entry left by an older version is no longer sent
+    const f = fixture("a.md", "text");
+    f.synced("a.md", "wrong", 100, 4);
+    await notes.noteModify(f.file, f.plugin);
+    await notes.receiveNoteUpload({ path: "a.md" }, f.plugin);
+    assert.deepEqual(f.sent.map((x) => x[1].contentHash), [hash("text"), hash("text")]);
+  }
   { // 服务端只改时间 / The server only updates the mtime
     const f = fixture("a.md", "first");
     await notes.noteModify(f.file, f.plugin);

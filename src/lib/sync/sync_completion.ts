@@ -3,6 +3,7 @@ import { SyncLogManager } from "./sync_log_manager";
 import {
   sweepStalledDownloadSessions,
   recoverInterruptedDownloads,
+  retryUnfinishedDownloads,
   checkAndUploadAttachments,
   cleanupFileUploadGuards,
   applyDeferredFileSyncTime,
@@ -172,6 +173,13 @@ export function checkSyncCompletion(
         await recoverInterruptedDownloads(plugin);
       } catch (e) {
         dumpError("[Sync] Interrupted download recovery failed", e);
+      }
+      // Request again attachments whose earlier download failed or never finished
+      // 重新请求之前失败或没下完的附件
+      try {
+        await retryUnfinishedDownloads(plugin);
+      } catch (e) {
+        dumpError("[Sync] Retrying unfinished downloads failed", e);
       }
       if (plugin.settings.cloudPreviewEnabled && !plugin.isSyncing && !plugin.syncState.activeSyncContext) {
         void checkAndUploadAttachments(plugin);

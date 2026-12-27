@@ -72,7 +72,7 @@ test("vault scan queues a 96 MB attachment only when the limit permits it", asyn
       ${operator.slice(start, end)}
       return files;
     }
-  `, { ...helpers, TFile, TFolder: class {}, hasPendingDownloadCommit: () => false });
+  `, { ...helpers, TFile, TFolder: class {}, hasPendingDownloadCommit: () => false, isHeldByDownloadCommit: async () => false });
 
   const list = [new TFile("small.bin", MB), new TFile("large.bin", 96 * MB)];
   async function queuedPaths(binarySyncLimitEnabled, attachmentSyncLimit) {

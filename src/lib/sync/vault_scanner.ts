@@ -26,7 +26,7 @@ import {
 } from "../utils/types";
 import { configAllPaths } from "./operator_config";
 import { probeEmptyNoteInsteadOfUpload } from "./empty_note_probe";
-import { isPluginUnloading, hasPendingDownloadCommit } from "./operator_file";
+import { isPluginUnloading, hasPendingDownloadCommit, isHeldByDownloadCommit } from "./operator_file";
 import { FileCloudPreview } from "../storage/file_cloud_preview";
 import { SyncLogManager } from "./sync_log_manager";
 import type FastSync from "../../main";
@@ -255,7 +255,8 @@ export async function scanVaultForSync(
             if (isLargeBinarySyncRisk(file.stat.size, plugin)) continue;
             // Skip files with an interrupted download commit so they are re-downloaded instead of uploaded.
             // 上次下载写盘被打断，本地文件可能残缺：本轮不列入（不上传），同步结束后重新下载。
-            if (hasPendingDownloadCommit(plugin, file.path)) continue;
+            // A user change to an untouched old file is listed as usual. / 用户改了写入未动过的旧文件时照常列入。
+            if (await isHeldByDownloadCommit(plugin, file.path)) continue;
             const skipSync =
               plugin.settings.cloudPreviewEnabled &&
               (!plugin.settings.cloudPreviewTypeRestricted ||

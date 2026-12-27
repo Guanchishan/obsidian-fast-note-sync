@@ -189,26 +189,19 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
       const baseHash = plugin.fileHashManager.getPathHash(file.path)
       const lastSyncMtime = plugin.lastSyncMtime.get(file.path)
 
-      // Optimization: try reading a valid hash from cache first
-      // 优化：先尝试从缓存获取有效哈希
-      let contentHash = plugin.fileHashManager.getValidHash(file.path, file.stat.mtime, file.stat.size);
-      let content: string | null = null;
-
-      if (contentHash !== null) {
-        // Intercept if the cached hash matches baseHash and the last synced mtime
-        // 如果哈希有效，且与 baseHash 和最后同步时间一致，则拦截
-        if (contentHash === baseHash && (lastSyncMtime !== undefined && lastSyncMtime === file.stat.mtime)) {
-          dump(`Note modify intercepted (cache match): ${file.path}`)
-          return
-        }
-      } else {
-        // Cache missing or stale; recompute content hash
-        // 缓存失效或不存在，计算新哈希
-        content = await plugin.app.vault.read(file)
-        contentHash = await hashContentAsync(content)
+      // Optimization: a valid cached hash that matches baseHash and the last synced mtime means nothing to send
+      // 优化：缓存哈希有效，且与 baseHash 和最后同步时间一致，则拦截
+      const cachedHash = plugin.fileHashManager.getValidHash(file.path, file.stat.mtime, file.stat.size);
+      if (cachedHash !== null && cachedHash === baseHash && (lastSyncMtime !== undefined && lastSyncMtime === file.stat.mtime)) {
+        dump(`Note modify intercepted (cache match): ${file.path}`)
+        return
       }
 
-      if (content === null) content = await plugin.app.vault.read(file)
+      // The server stores the hash it is told, so compute it from the content being sent, not from the cache:
+      // a wrong cache entry (for example one left by an older version) would otherwise be sent with this content.
+      // 服务端照收报上去的哈希，所以必须由实际发送的内容算出，不用缓存值：否则错误的缓存（例如旧版留下的）会随这份内容一起报上去。
+      const content = await plugin.app.vault.read(file)
+      const contentHash = await hashContentAsync(content)
 
       // #205: empty + never synced + not conflicted -> hold the upload, probe the server first
       // #205：空白 + 从未同步 + 非冲突 → 不上传，先探测服务端是否已有该笔记
@@ -241,6 +234,7 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
       }
       if (!await plugin.concurrencyLimiter.waitForSlot(file.path)) return
       recordNoteUploadSnapshot(plugin, file.path, { hash: contentHash, mtime: sentMtime, size: sentSize })
+      plugin.syncState.sentNoteStats?.set(file.path, { hash: contentHash, mtime: sentMtime, size: sentSize })
       void plugin.websocket.SendMessage("NoteModify", data)
       dump(`Note modify send`, data.path, data.contentHash, data.mtime, data.pathHash)
     } finally {
@@ -630,11 +624,10 @@ export const receiveNoteUpload = async function (data: ReceivePathMessage, plugi
   plugin.addIgnoredFile(file.path)
 
   const baseHash = plugin.fileHashManager.getPathHash(file.path)
-  // Try to get from cache
-  // 尝试从缓存获取
-  let contentHash = plugin.fileHashManager.getValidHash(file.path, file.stat.mtime, file.stat.size);
+  // Hash the content being sent, not the cached value
+  // 哈希必须由实际发送的内容算出，不用缓存值
   const content = await plugin.app.vault.read(file);
-  if (contentHash === null) contentHash = await hashContentAsync(content);
+  const contentHash = await hashContentAsync(content);
 
   // #205: empty + never synced + not conflicted -> do not answer the NeedPush upload, probe the
   // server first; the page item is counted complete right away, and the probe verdict
@@ -683,6 +676,7 @@ export const receiveNoteUpload = async function (data: ReceivePathMessage, plugi
     return
   }
   recordNoteUploadSnapshot(plugin, file.path, { hash: contentHash, mtime: sentMtime, size: sentSize })
+  plugin.syncState.sentNoteStats?.set(file.path, { hash: contentHash, mtime: sentMtime, size: sentSize })
   void plugin.websocket.SendMessage("NoteModify", sendData, undefined, () => {
     plugin.removeIgnoredFile(file.path)
   }, (data as ReceivePathMessage & { context?: string }).context)
