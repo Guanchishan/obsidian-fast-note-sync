@@ -1,4 +1,4 @@
-import { hashContentAsync, dump, isPathExcluded, showSyncNotice, isLargeBinarySyncRisk, describeBinarySyncLimit, logMemorySnapshot, hashFileAsync, debounce, LocalStateFileMirror } from "../utils/helpers";
+import { hashContentAsync, dump, isPathExcluded, showSyncNotice, isLargeBinarySyncRisk, describeBinarySyncLimit, logMemorySnapshot, hashFileAsync, debounce, LocalStateFileMirror, MIRROR_ONLY, saveMirroredState } from "../utils/helpers";
 import { $ } from "../../i18n/lang";
 import type FastSync from "../../main";
 
@@ -164,7 +164,7 @@ export class FileHashManager {
   private loadSyncFromStorage(): boolean {
     try {
       const data = this.plugin.app.loadLocalStorage(this.syncStorageKey) as string | null;
-      if (!data) return false;
+      if (!data || data === MIRROR_ONLY) return false;
       return this.parseAndLoadSync(data);
     } catch (error) {
       dump("FileHashManager: failed to load sync baseline from localStorage", error);
@@ -438,6 +438,7 @@ export class FileHashManager {
   private loadFromStorage(): boolean {
     try {
       let data = this.plugin.app.loadLocalStorage(this.storageKey) as string | null;
+      if (data === MIRROR_ONLY) return false;
 
       // Migration: if the new key is empty, fall back through legacy key formats from newest to oldest.
       // 迁移逻辑：如果新键无数据，按由新到旧依次回溯历史键格式。
@@ -528,7 +529,7 @@ export class FileHashManager {
     }
 
     try {
-      this.plugin.app.saveLocalStorage(this.storageKey, data);
+      saveMirroredState(this.plugin, this.storageKey, data);
     } catch (error) {
       dump("FileHashManager: failed to save to localStorage", error);
       const msg = error instanceof Error ? error.message : String(error);
@@ -567,7 +568,7 @@ export class FileHashManager {
     }
 
     try {
-      this.plugin.app.saveLocalStorage(this.syncStorageKey, data);
+      saveMirroredState(this.plugin, this.syncStorageKey, data);
     } catch (error) {
       dump("FileHashManager: failed to save sync baseline hash map to localStorage", error);
     }

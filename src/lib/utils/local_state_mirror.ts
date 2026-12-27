@@ -10,6 +10,31 @@ import { sleep } from "./common_utils";
  */
 
 /**
+ * Left under a localStorage key whose data did not fit: the next start reads the mirror file instead.
+ * localStorage 放不下时留在键上的标记，表示应读镜像文件。
+ */
+export const MIRROR_ONLY = "mirror-only";
+
+/**
+ * Save state that also has a mirror file. Obsidian's saveLocalStorage swallows errors such as a full quota and
+ * leaves the old value in place, which the next start would take for current data. So read the value back, and
+ * if it was not stored, leave a marker instead that sends the next start to the mirror file.
+ * 写入有镜像文件的状态。Obsidian 的 saveLocalStorage 会吞掉空间不足等异常，旧值则原样留在键上，
+ * 下次启动会被当成最新数据，所以要读回核对；没写进去就换成标记，让启动时改读镜像文件。
+ *
+ * @param plugin FastSync plugin instance / FastSync 插件实例
+ * @param key localStorage key / localStorage 键
+ * @param data Serialized state / 序列化后的状态
+ */
+export const saveMirroredState = (plugin: FastSync, key: string, data: string): void => {
+  plugin.app.saveLocalStorage(key, data);
+  if (plugin.app.loadLocalStorage(key) === data) return;
+  dump(`localStorage could not hold ${key} (${data.length} chars), using its mirror file`);
+  plugin.app.saveLocalStorage(key, null);
+  plugin.app.saveLocalStorage(key, MIRROR_ONLY);
+}
+
+/**
  * Local state file mirror: mirrors a piece of localStorage-only state into a file inside the vault,
  * so it can be recovered after mobile WebView localStorage gets cleared by the system (file hash map /
  * config hash map / folder snapshot, etc). The mirror path lives under the plugin dir and is excluded

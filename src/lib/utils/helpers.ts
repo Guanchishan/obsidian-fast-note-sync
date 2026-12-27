@@ -37,6 +37,8 @@ export {
 
 export {
   LocalStateFileMirror,
+  MIRROR_ONLY,
+  saveMirroredState,
   waitForFolderEmpty,
 } from "./local_state_mirror";
 
