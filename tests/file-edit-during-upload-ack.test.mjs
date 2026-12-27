@@ -125,6 +125,10 @@ function fixture(name, initial) {
           bytes.set(x.path, new Uint8Array(data));
           Object.assign(x.stat, options ?? {}, { size: data.byteLength });
         },
+        // Desktop sets an attachment's times by appending nothing / 桌面端追加空内容来改附件时间
+        append: async (x, _data, options) => {
+          Object.assign(x.stat, options ?? {});
+        },
         rename: async (x, to) => {
           const stored = bytes.get(x.path);
           bytes.delete(x.path);

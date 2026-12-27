@@ -43,6 +43,11 @@ const helpers = {
   getPluginDir: () => ".plugin",
   vaultDelete: async (vault, file) => { await vault.delete?.(file); },
   hashArrayBuffer: async (buffer) => rollingHash(new Uint8Array(buffer)),
+  // The hash with the stat of the content that was hashed (the disk's stat) / 哈希及所哈希内容在磁盘上的 stat
+  hashFileWithStat: async (app, p) => {
+    const st = await app.vault.adapter.stat(p);
+    return { hash: await helpers.hashFileAsync(app, p), mtime: st.mtime, size: st.size };
+  },
   hashFileAsync: async (_app, p) => {
     const f = current;
     if (!f) throw new Error("no fixture");
@@ -107,7 +112,7 @@ function fixture(name, initial) {
     },
     app: {
       vault: {
-        adapter: {},
+        adapter: { stat: async (p) => { const x = all.get(p); return x ? { type: "file", ...x.stat } : null; } },
         getFileByPath: (p) => all.get(p) ?? null,
         getName: () => "v",
         readBinary: async (x) => {

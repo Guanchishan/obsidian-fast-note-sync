@@ -14,6 +14,7 @@ const helpers = new Proxy({
   hashContent: s => `p${s.length}`,
   hashContentAsync: async s => s,
   hashFileAsync: async () => "edited",
+  hashFileWithStat: async () => ({ hash: "edited", mtime: 1, size: 1 }),
   vaultDelete: (vault, f) => vault.delete(f),
 }, { get: (target, name) => target[name] ?? (() => undefined) });
 const loader = createTsLoader({
@@ -37,6 +38,7 @@ async function run(kind, { pending = false, content = "synced", base = "synced",
     settings: { syncEnabled: true, readonlySyncEnabled: readonly, vault: "v" },
     app: { fileManager: { trashFile: async f => trashed.push(f.path) },
       vault: { getFileByPath: q => (q === p ? file : null), read: async () => content,
+        adapter: { stat: async () => ({ type: "file", mtime: 1, size: 1, ...file.stat }) },
         delete: async f => trashed.push(f.path) } },
     lockManager: { withLock: async (_, fn) => fn() },
     websocket: { SendMessage: async action => sent.push(action) },

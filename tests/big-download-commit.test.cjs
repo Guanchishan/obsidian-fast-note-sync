@@ -135,6 +135,9 @@ function createFixture({ withAppend = true, existing = null, readonly = false } 
     getFolderByPath: () => ({}),
     createFolder: async () => {},
     readBinary: async (file) => file.data.slice().buffer,
+    append: async (_file, data, options) => {
+      writes.push({ kind: "append-text", data, options });
+    },
     modifyBinary: async (file, buf, options) => {
       file.data = new Uint8Array(buf).slice();
       file.stat.size = file.data.byteLength;
@@ -568,12 +571,12 @@ const getPersistedMarker = (store, filePath) => {
     assert.equal(operatorFile.hasPendingDownloadCommit(fx.plugin, "rec.m4a"), false, "no marker when nothing was written");
   });
 
-  // 11. 移动端 mtime 更新跳过大文件重写；小文件与桌面端保持不变
-  // Mobile mtime update: large file is not rewritten; small file and desktop still are.
+  // 11. 移动端 mtime 更新不重写任何大小的文件；桌面端只改时间、不重写内容
+  // Mobile mtime update: no file is rewritten, whatever its size; desktop sets the times without rewriting.
   await runGroup(
     11,
-    "Mobile mtime update: large file is not rewritten; small file and desktop still are",
-    "移动端 mtime 更新跳过大文件重写；小文件与桌面端保持不变",
+    "Mobile mtime update: no file is rewritten, whatever its size; desktop sets the times without rewriting",
+    "移动端 mtime 更新不重写任何大小的文件；桌面端只改时间、不重写内容",
     async () => {
     Platform.isMobile = true;
 
@@ -590,7 +593,8 @@ const getPersistedMarker = (store, filePath) => {
       { path: "rec.m4a", mtime: 7000, ctime: 1, lastTime: 10 },
       mobileSmall.plugin,
     );
-    assert.deepEqual(mobileSmall.writes.map((w) => w.kind), ["modify"], "small file still rewritten");
+    assert.equal(mobileSmall.writes.length, 0, "small file not rewritten on mobile either");
+    assert.equal(mobileSmall.plugin.lastSyncMtime.get("rec.m4a"), 7000);
 
     Platform.isMobile = false;
 
@@ -599,7 +603,9 @@ const getPersistedMarker = (store, filePath) => {
       { path: "rec.m4a", mtime: 7000, ctime: 1, lastTime: 10 },
       desktopLarge.plugin,
     );
-    assert.deepEqual(desktopLarge.writes.map((w) => w.kind), ["modify"], "desktop behaviour unchanged");
+    assert.deepEqual(desktopLarge.writes.map((w) => w.kind), ["append-text"], "desktop sets the times without rewriting");
+    assert.equal(desktopLarge.writes[0].data, "");
+    assert.equal(desktopLarge.writes[0].options.mtime, 7000);
   });
 
   // 12. 恢复重试计数满 1 天冷却期后自动过期重试，同时全程保留保护标记

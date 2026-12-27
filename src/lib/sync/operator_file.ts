@@ -25,6 +25,9 @@ import {
   notifySyncFailureOnce,
   logMemorySnapshot,
   hashFileAsync,
+  hashFileWithStat,
+  FileRangeReader,
+  FILE_HASH_THRESHOLD,
   vaultDelete,
 } from "../utils/helpers";
 import { FileCloudPreview } from "../storage/file_cloud_preview";
@@ -336,17 +339,30 @@ export const fileModify = async function (
       const baseHash = plugin.fileHashManager.getPathHash(file.path);
       const lastSyncMtime = plugin.lastSyncMtime.get(file.path);
 
+      // Size and mtime come from the disk: TFile.stat can lag behind it, and the server records what is announced here.
+      // 大小和时间取自磁盘：TFile.stat 可能还没更新，而服务端记录的就是这里报上去的值。
+      let stat = await plugin.app.vault.adapter.stat(file.path);
+      if (!stat) {
+        // A renewed upload must fail visibly, or its item is never settled / 重试上传时要让调用方知道失败，否则该项永远不会结算
+        if (forceCheck) throw new Error(`File not found: ${file.path}`);
+        return;
+      }
+
       // Optimization: try reading a valid hash from cache first
       // 优化：先尝试从缓存获取有效哈希
-      let contentHash = plugin.fileHashManager.getValidHash(file.path, file.stat.mtime, file.stat.size);
+      let contentHash = plugin.fileHashManager.getValidHash(file.path, stat.mtime, stat.size);
 
       if (contentHash !== null) {
-        if (!forceCheck && contentHash === baseHash && (lastSyncMtime !== undefined && lastSyncMtime === file.stat.mtime)) {
+        if (!forceCheck && contentHash === baseHash && (lastSyncMtime !== undefined && lastSyncMtime === stat.mtime)) {
           dump(`File modify intercepted (cache match): ${file.path}`);
           return;
         }
       } else {
-        contentHash = await hashFileAsync(plugin.app, file.path);
+        // The hash and the size and mtime must come from the same content: hash again if it changed meanwhile.
+        // 哈希与大小、时间须出自同一份内容：期间变了就重算。
+        const hashed = await hashFileWithStat(plugin.app, file.path);
+        contentHash = hashed.hash;
+        stat = { ...stat, mtime: hashed.mtime, size: hashed.size };
         logMemorySnapshot(`after modify hash ${file.path}`);
         // Only the mtime changed (for example after a mtime rewrite that the server asked for): the server already
         // holds this content, so record the hash for the new stat and do not ask the server again. Asking would
@@ -354,7 +370,7 @@ export const fileModify = async function (
         // 只是 mtime 变了（例如按服务端要求改写了时间戳）：服务端已有这份内容，记下新 stat 对应的哈希即可，不再询问服务端。
         // 内容未变时服务端的回复不带路径，上传槽位会一直等到 Ack 超时。
         if (!forceCheck && contentHash === baseHash) {
-          plugin.fileHashManager.setFileHash(file.path, contentHash, file.stat.mtime, file.stat.size);
+          plugin.fileHashManager.setFileHash(file.path, contentHash, stat.mtime, stat.size);
           dump(`File modify intercepted (content unchanged): ${file.path}`);
           return;
         }
@@ -365,9 +381,9 @@ export const fileModify = async function (
         path: file.path,
         pathHash: hashContent(file.path),
         contentHash: contentHash,
-        mtime: file.stat.mtime,
+        mtime: stat.mtime,
         ctime: getSafeCtime(file.stat),
-        size: file.stat.size,
+        size: stat.size,
         // Always pass baseHash info; set baseHashMissing if unavailable
         // 始终传递 baseHash 信息，如果不可用则标记 baseHashMissing
         ...(baseHash !== null ? { baseHash } : { baseHashMissing: true }),
@@ -598,6 +614,20 @@ export const fileRename = async function (
 // ─── 下行文件操作处理 ──────────────────────────────────────────────────────────────────────
 
 /**
+ * Set an attachment's times. On desktop, appending nothing sets the times without reading and rewriting the whole
+ * file; on mobile the content has to be written again.
+ * 设置附件的时间。桌面端追加空内容即可改时间，不必把整个文件读出再写回；手机端只能整份重写。
+ */
+const setAttachmentTimes = async (plugin: FastSync, file: TFile, times: { ctime?: number; mtime?: number }): Promise<void> => {
+  const options = { ...((times.ctime ?? 0) > 0 && { ctime: times.ctime }), ...((times.mtime ?? 0) > 0 && { mtime: times.mtime }) };
+  if (Platform.isMobile) {
+    await plugin.app.vault.modifyBinary(file, await plugin.app.vault.readBinary(file), options);
+  } else {
+    await plugin.app.vault.append(file, "", options);
+  }
+};
+
+/**
  * Handle server instruction to upload attachment chunks.
  * 接收服务端文件上传指令 (FileUpload)。
  * @param data File upload instruction payload / 服务端文件上传指令消息载荷
@@ -652,15 +682,62 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
     runtime.uploadTracker.setContext(data.path, plugin.syncState.activeSyncContext);
 
     let sentSnapshot: SentFileUploadSnapshot | null = null;
+    // Files over 10 MB are not loaded whole: their hash is taken from ranges, and each chunk is read when it is sent.
+    // 超过 10 MB 的文件不整份读入内存：哈希按范围读取，每一片在发送时才读取。
+    let reader: FileRangeReader | null = null;
+    // Size and mtime of the content that was hashed, for a reader-based upload.
+    // 按范围上传时，所哈希内容对应的大小和修改时间。
+    let readStat: { size: number; mtime: number } | null = null;
+    const uploadSize = file.stat.size;
+    const announceAgain = (reason: string) => {
+      if (uploadState.cancelled) return; // The cancellation owner already released the slot / 取消方已释放槽位
+      dump(`${reason}, announcing it again: ${data.path}`);
+      try {
+        plugin.app.saveLocalStorage(checkpointKey, null);
+      } catch {
+        /* ignore */
+      }
+      plugin.syncState?.announcedUploadHashes?.delete(data.path);
+      plugin.syncState.pendingFilePushPageIndex.delete(data.path);
+      // A stale cache entry would be announced again unchanged / 过期的缓存会被原样再报一次
+      plugin.fileHashManager.removeCachedHash(data.path);
+      runtime.uploadTracker.clearTracking(data.path);
+      plugin.totalChunksToUpload -= actualTotalChunks;
+      plugin.concurrencyLimiter.releaseSlot(data.path);
+      plugin.recordSyncCompleted("file", data.pageIndex);
+      void fileModify(file, plugin, false, true).catch((e) => dumpError(`Failed to announce changed file: ${data.path}`, e));
+    };
     try {
       let content: ArrayBuffer | null = null;
-      try {
-        logMemorySnapshot(`before upload read ${data.path}`);
-        content = await plugin.app.vault.readBinary(file);
-      } catch (e) {
-        dump(`Failed to read file for upload: ${data.path}`, e);
+      let contentHash: string | null = null;
+      if (uploadSize > FILE_HASH_THRESHOLD) {
+        try {
+          const before = await plugin.app.vault.adapter.stat(file.path);
+          contentHash = await hashFileAsync(plugin.app, file.path);
+          const after = await plugin.app.vault.adapter.stat(file.path);
+          if (before && after && before.size === after.size && before.mtime === after.mtime) {
+            readStat = { size: after.size, mtime: after.mtime };
+          }
+        } catch (e) {
+          dump(`Failed to read file for upload: ${data.path}`, e);
+          contentHash = null;
+        }
+        if (contentHash !== null && (!readStat || readStat.size !== uploadSize)) {
+          // Changed while it was hashed, or its size differs from the chunk count already set up
+          // 哈希期间文件变了，或大小与已算好的分片数不符
+          announceAgain("File changed while it was read for upload");
+          return;
+        }
+        if (contentHash !== null) reader = new FileRangeReader(plugin.app, file.path);
+      } else {
+        try {
+          logMemorySnapshot(`before upload read ${data.path}`);
+          content = await plugin.app.vault.readBinary(file);
+        } catch (e) {
+          dump(`Failed to read file for upload: ${data.path}`, e);
+        }
       }
-      if (!content) {
+      if (!content && !reader) {
         runtime.uploadTracker.clearTracking(data.path);
         plugin.fileSyncTasks.failed++;
         plugin.totalChunksToUpload -= actualTotalChunks;
@@ -669,9 +746,12 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
         return;
       }
 
-      // Hash the exact bytes about to be uploaded; a second read could see different content.
-      // 哈希直接取自即将上传的字节，避免读取与重新读盘之间文件被改导致字节与哈希不同源。
-      const contentHash = await hashArrayBuffer(content);
+      // Hash the exact bytes about to be uploaded; a second read could see different content. A reader-based
+      // upload checks before its last chunk that the file did not change since it was hashed.
+      // 哈希直接取自即将上传的字节，避免读取与重新读盘之间文件被改导致字节与哈希不同源；按范围上传时，
+      // 最后一片发送前核对文件自哈希以来没有变。
+      if (content) contentHash = await hashArrayBuffer(content);
+      if (contentHash === null) return;
       logMemorySnapshot(`after upload hash ${file.path}`);
       // The server records the hash that was announced for this upload, but the content is only read now. If the
       // file changed in between, or the cached hash that was announced was stale, drop this upload and announce
@@ -680,22 +760,10 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
       // 放弃这次上传并重新询问，否则服务端会把这份内容记在另一个版本的哈希下。
       const announcedHash = plugin.syncState?.announcedUploadHashes?.get(data.path);
       if (announcedHash !== undefined && announcedHash !== contentHash) {
-        dump(`File content differs from the announced hash, announcing it again: ${data.path}`);
         content = null;
-        try {
-          plugin.app.saveLocalStorage(checkpointKey, null);
-        } catch {
-          /* ignore */
-        }
-        plugin.syncState?.announcedUploadHashes?.delete(data.path);
-        plugin.syncState.pendingFilePushPageIndex.delete(data.path);
-        // A stale cache entry would be announced again unchanged / 过期的缓存会被原样再报一次
-        plugin.fileHashManager.removeCachedHash(data.path);
-        runtime.uploadTracker.clearTracking(data.path);
-        plugin.totalChunksToUpload -= actualTotalChunks;
-        plugin.concurrencyLimiter.releaseSlot(data.path);
-        plugin.recordSyncCompleted("file", data.pageIndex);
-        void fileModify(file, plugin, false, true).catch((e) => dumpError(`Failed to announce changed file: ${data.path}`, e));
+        reader?.close();
+        reader = null;
+        announceAgain("File content differs from the announced hash");
         return;
       }
       // Record the snapshot actually sent; FileUploadAck verifies local content against it.
@@ -737,7 +805,7 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
         {
           操作: "文件上传",
           路径: data.path,
-          文件大小: `${(content.byteLength / 1024 / 1024).toFixed(2)} MB`,
+          文件大小: `${((content?.byteLength ?? uploadSize) / 1024 / 1024).toFixed(2)} MB`,
           分片大小: `${(chunkSize / 1024).toFixed(0)} KB`,
           分片数量: actualTotalChunks,
           SessionID: data.sessionId.substring(0, 8) + "...",
@@ -748,9 +816,24 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
 
       for (let i = startChunkIndex; i < actualTotalChunks; i++) {
         const start = i * chunkSize;
-        const end = Math.min(start + chunkSize, content.byteLength);
+        const end = Math.min(start + chunkSize, content?.byteLength ?? uploadSize);
         const length = end - start;
-        const chunk = new Uint8Array(content, start, length);
+        const chunk = content ? new Uint8Array(content, start, length) : await reader!.read(start, length);
+
+        // The file may have changed while it was read chunk by chunk: hold back the last chunk, so that the
+        // server does not store a mix of versions.
+        // 逐片读取期间文件可能又改了：最后一片不发，服务端就不会存下拼凑的内容。
+        if (reader && readStat && i === actualTotalChunks - 1) {
+          const now = await plugin.app.vault.adapter.stat(file.path);
+          if (!now || now.size !== readStat.size || now.mtime !== readStat.mtime) {
+            reader.close();
+            reader = null;
+            if (sentSnapshot) runtime.uploadTracker.removeSentUpload(data.path, sentSnapshot);
+            sentSnapshot = null;
+            announceAgain("File changed while it was uploaded");
+            return;
+          }
+        }
 
         const sessionIdBytes = new TextEncoder().encode(data.sessionId);
         const chunkIndexBytes = new Uint8Array(4);
@@ -895,6 +978,7 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
       plugin.concurrencyLimiter.releaseSlot(data.path);
       plugin.recordSyncCompleted("file", data.pageIndex);
     } finally {
+      reader?.close();
       runtime.uploadTracker.clearActiveUploadIfSame(data.path, uploadState);
     }
   };
@@ -1129,7 +1213,12 @@ export const receiveFileSyncMtime = async function (data: ReceiveMtimeMessage, p
   await plugin.lockManager.withLock(normalizedPath, async () => {
     const file = plugin.app.vault.getFileByPath(normalizedPath);
     if (file) {
-      if (isLargeBinarySyncRisk(file.stat.size, plugin) || (Platform.isMobile && file.stat.size >= STREAM_COMMIT_MIN_BYTES)) {
+      // On mobile never rewrite a file only to set its mtime, whatever its size: a rewrite of >= 5 MiB is truncated
+      // first and then appended, so being killed mid-way leaves a truncated file; and the time iOS records after the
+      // rewrite does not match the server's, so every full sync asked again, and each rewrite fired a modify event.
+      // 手机端任何大小都不为改时间重写：≥5 MiB 的重写会先清空再分段追加，中途被杀会留下残缺文件；
+      // 重写后 iOS 记下的时间和服务端对不上，下次全盘同步又会被要求改一次，重写本身还会触发修改事件。
+      if (isLargeBinarySyncRisk(file.stat.size, plugin) || Platform.isMobile) {
         dump(`Skip binary mtime rewrite for large attachment: ${normalizedPath}`, file.stat.size);
         plugin.lastSyncMtime.set(data.path, data.mtime);
         advanceFileSyncTime(plugin, data.lastTime);
@@ -1137,8 +1226,7 @@ export const receiveFileSyncMtime = async function (data: ReceiveMtimeMessage, p
       }
       plugin.addIgnoredFile(normalizedPath);
       try {
-        const content = await plugin.app.vault.readBinary(file);
-        await plugin.app.vault.modifyBinary(file, content, { ...(data.ctime > 0 && { ctime: data.ctime }), ...(data.mtime > 0 && { mtime: data.mtime }) });
+        await setAttachmentTimes(plugin, file, data);
         plugin.lastSyncMtime.set(data.path, data.mtime);
         advanceFileSyncTime(plugin, data.lastTime);
       } finally {
@@ -1501,8 +1589,7 @@ export const receiveFileSyncRename = async function (
             if (isLargeBinarySyncRisk(renamedFile.stat.size, plugin) || (Platform.isMobile && renamedFile.stat.size >= STREAM_COMMIT_MIN_BYTES)) {
               dump(`Skip renamed binary mtime rewrite for large attachment: ${normalizedNewPath}`, renamedFile.stat.size);
             } else {
-              const content = await plugin.app.vault.readBinary(renamedFile);
-              await plugin.app.vault.modifyBinary(renamedFile, content, { ...((data.ctime ?? 0) > 0 && { ctime: data.ctime }), ...((data.mtime ?? 0) > 0 && { mtime: data.mtime }) });
+              await setAttachmentTimes(plugin, renamedFile, data);
             }
           }
         }

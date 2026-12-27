@@ -59,7 +59,7 @@ export const hashContentAsync = async function (content: string): Promise<string
   return String(hash)
 }
 
-const FILE_HASH_THRESHOLD = 10 * 1024 * 1024 // 10MB
+export const FILE_HASH_THRESHOLD = 10 * 1024 * 1024 // 10MB
 const FILE_HASH_SLICE_SIZE = 5 * 1024 * 1024 // 5MB
 
 /**
@@ -141,7 +141,7 @@ const RANGE_READ_IDLE_TIMEOUT_MS = 30000
  * 因此 200 应答要看长度：正好是所请求的长度就是那一段，更长则是整个文件，须自行定位。
  * 遇到整个文件时，之后向后的读取沿用同一条数据流，不重新请求。
  */
-class FileRangeReader {
+export class FileRangeReader {
   private controller: AbortController | null = null
   private next: (() => Promise<Uint8Array | null>) | null = null
   private rest: Uint8Array = new Uint8Array(0)
@@ -318,8 +318,9 @@ export const hashFileAsync = async function (app: App, path: string): Promise<st
     const buffer = await app.vault.adapter.readBinary(path)
     view = new Uint8Array(buffer)
   } else {
-    // Large file optimization: prefer fetch + Range to read only head/middle/tail 5MB slices.
-    // 大文件优化：优先使用 fetch + Range 仅读取前 5MB、中间 5MB 和后 5MB。
+    // Large files: read only the first, middle and last 5 MB. A failed read throws and the caller skips the
+    // file; loading all of it into memory instead can crash the app on mobile devices.
+    // 大文件只读取前 5MB、中间 5MB 和后 5MB。读取失败时抛错，由调用方跳过：整份读入内存会使移动端崩溃。
     const midOffset = computeMidSliceStart(size)
     const reader = new FileRangeReader(app, path)
     try {
@@ -327,22 +328,6 @@ export const hashFileAsync = async function (app: App, path: string): Promise<st
       view.set(await reader.read(0, FILE_HASH_SLICE_SIZE), 0)
       view.set(await reader.read(midOffset, Math.min(FILE_HASH_SLICE_SIZE, size - midOffset)), FILE_HASH_SLICE_SIZE)
       view.set(await reader.read(Math.max(0, size - FILE_HASH_SLICE_SIZE), FILE_HASH_SLICE_SIZE), FILE_HASH_SLICE_SIZE * 2)
-    } catch (e) {
-      dump(`hashFileAsync: readRange failed or timeout, falling back to full read for ${path}: ${(e as Error).message}`);
-      // Fallback: read the full file into memory.
-      // 兜底方案：加载完整文件内容。
-      const buffer = await app.vault.adapter.readBinary(path)
-      const fullView = new Uint8Array(buffer)
-      view = new Uint8Array(FILE_HASH_SLICE_SIZE * 3)
-
-      const headLen = Math.min(size, FILE_HASH_SLICE_SIZE)
-      const tailLen = Math.min(size, FILE_HASH_SLICE_SIZE)
-      const tailStart = Math.max(0, size - tailLen)
-      const midLen = Math.min(FILE_HASH_SLICE_SIZE, size - midOffset)
-
-      view.set(fullView.subarray(0, headLen), 0)
-      view.set(fullView.subarray(midOffset, midOffset + midLen), FILE_HASH_SLICE_SIZE)
-      view.set(fullView.subarray(tailStart, size), FILE_HASH_SLICE_SIZE * 2)
     } finally {
       reader.close()
     }
@@ -351,6 +336,55 @@ export const hashFileAsync = async function (app: App, path: string): Promise<st
   const hash = await computeRollingHash(view)
   dump(`[HashFile] [Calc] path=${path} size=${formatFileSize(size)} hash=${hash}`)
   return hash
+}
+
+/**
+ * Hash a file together with the stat of the very content that was hashed: if the file changed
+ * while it was read, throw if it keeps changing. TFile.stat can lag behind the disk and must not be paired
+ * with content that was just read.
+ * 计算文件哈希，并返回与所读内容对应的 stat：读取期间文件变了就重读，一直在变则抛错。
+ * TFile.stat 可能落后于磁盘，不得与刚读到的内容配对。
+ */
+export const hashFileWithStat = async function (app: App, path: string): Promise<{ hash: string; mtime: number; size: number }> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const before = await app.vault.adapter.stat(path)
+    if (!before) throw new Error(`File not found: ${path}`)
+    const hash = await hashFileAsync(app, path)
+    const after = await app.vault.adapter.stat(path)
+    if (after && after.mtime === before.mtime && after.size === before.size) return { hash, mtime: after.mtime, size: after.size }
+  }
+  throw new Error(`File keeps changing: ${path}`)
+}
+
+/**
+ * Legacy content hashes of a large file. Plugin versions before 2.3.1, and uploads through REST/MCP, hashed
+ * only the first and last 5 MB; a known old bug hashed the head three times. Those values are still in server
+ * and local records, and are used here only to tell that the content did not really change.
+ * Small files have a single algorithm, so the result is empty.
+ * 大文件的旧版内容哈希。插件 2.3.1 以前、以及 REST/MCP 上传，大文件只取头尾各 5 MB；另有一个已知的旧 bug 把头部取了三次。
+ * 这些值仍留在服务端和本机记录里，只用来判断「内容其实没变」。小文件只有一种算法，返回空数组。
+ */
+export const hashFileLegacyVariants = async function (app: App, path: string): Promise<string[]> {
+  const stat = await app.vault.adapter.stat(path)
+  if (!stat || stat.size <= FILE_HASH_THRESHOLD) return []
+  const size = stat.size
+  const reader = new FileRangeReader(app, path)
+  let head: Uint8Array
+  let tail: Uint8Array
+  try {
+    head = await reader.read(0, FILE_HASH_SLICE_SIZE)
+    tail = await reader.read(size - FILE_HASH_SLICE_SIZE, FILE_HASH_SLICE_SIZE)
+  } finally {
+    reader.close()
+  }
+  const view = new Uint8Array(FILE_HASH_SLICE_SIZE * 3)
+  view.set(head, 0)
+  view.set(tail, FILE_HASH_SLICE_SIZE)
+  const headTail = await computeRollingHash(view.subarray(0, FILE_HASH_SLICE_SIZE * 2))
+  view.set(head, FILE_HASH_SLICE_SIZE)
+  view.set(head, FILE_HASH_SLICE_SIZE * 2)
+  const headThrice = await computeRollingHash(view)
+  return [headTail, headThrice]
 }
 
 /**

@@ -10,6 +10,7 @@ import {
   isLargeBinarySyncRisk,
   describeBinarySyncLimit,
   hashFileAsync,
+  hashFileWithStat,
   formatFileSize,
   yieldToMain,
   sleep,
@@ -287,13 +288,13 @@ export async function scanVaultForSync(
               if (hashComputeCount >= MAX_HASH_PER_CYCLE) continue;
               hashComputeCount++;
               const attPath = file.path,
-                attMtime = file.stat.mtime,
-                attCtime = file.stat.ctime,
-                attSize = file.stat.size;
+                attCtime = file.stat.ctime;
               await scheduleHashTask(async () => {
                 try {
-                  const contentHash = await Promise.race([
-                    hashFileAsync(plugin.app, attPath),
+                  // Size and mtime of the very content that was hashed, from the disk: TFile.stat can lag behind it.
+                  // 大小和时间取自磁盘上被哈希的那份内容：TFile.stat 可能落后于磁盘。
+                  const { hash: contentHash, mtime: attMtime, size: attSize } = await Promise.race([
+                    hashFileWithStat(plugin.app, attPath),
                     new Promise<never>((_, reject) => window.setTimeout(() => reject(new Error(`Hash timeout`)), 15000)),
                   ]);
                   plugin.scannedFileHashes.set(attPath, { hash: contentHash, mtime: attMtime, size: attSize });

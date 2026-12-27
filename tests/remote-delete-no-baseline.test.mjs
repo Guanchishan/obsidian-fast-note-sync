@@ -17,6 +17,7 @@ const helpers = new Proxy({
   hashContent: s => `p${s.length}`,
   hashContentAsync: async s => `h:${s}`,
   hashFileAsync: async () => "scanned-hash",
+  hashFileWithStat: async () => ({ hash: "scanned-hash", mtime: 1700000000000, size: 15 }),
   hashArrayBuffer: async () => "scanned-hash",
   getSafeCtime: stat => stat.ctime,
   vaultDelete: async (vault, f) => vault.delete(f),
@@ -72,6 +73,7 @@ function fixture(kind, { content = "written offline", readonly = false } = {}) {
     app: {
       fileManager: { trashFile: async f => trashed.push(f.path) },
       vault: { getFileByPath: q => (q === k.path && !trashed.includes(q) ? local : null), read: async () => content,
+        adapter: { stat: async () => ({ type: "file", ...local.stat }) },
         delete: async f => trashed.push(f.path), getName: () => "v" },
       saveLocalStorage: noop,
     },
