@@ -61,8 +61,10 @@ import {
 } from "./file/file_variant_delete";
 import {
   findTruncatedLeftover,
+  fetchServerFile,
   findUploadConflict,
   holdsIncomingVersion,
+  serverHoldsSameContent,
   keepConflictCopy,
   keptConflictCopies,
   unsyncedLocalHash,
@@ -470,10 +472,27 @@ export const fileModify = async function (
         return;
       }
 
+      // Ask the server what it holds before announcing the file. Exactly this content already there: record it and
+      // stop, since the server would answer the upload check without a path and the upload would end as a failure.
+      // 报上去之前先问服务端有什么。服务端已经是这份内容：记下来就停，否则服务端回的确认不带路径，上传会记为失败。
+      let serverInfo: FileInfoResponse | null | undefined;
+      if (contentHash !== baseHash && !plugin.settings.cloudPreviewEnabled) {
+        serverInfo = await fetchServerFile(plugin, file.path);
+        if (serverHoldsSameContent(serverInfo, { contentHash, size: stat.size })) {
+          plugin.fileHashManager.setFileHash(file.path, contentHash, stat.mtime, stat.size);
+          if (serverInfo) plugin.lastSyncMtime.set(file.path, serverInfo.mtime);
+          // An earlier announce of this file is settled too / 先前报过的这个文件也一并了结
+          if (plugin.pendingUploadHashes.delete(file.path)) plugin.localStorageManager.savePending("pendingUploadHashes", plugin.pendingUploadHashes);
+          plugin.syncState?.announcedUploadHashes?.delete(file.path);
+          dump(`File modify intercepted (server already has this content): ${file.path}`);
+          return;
+        }
+      }
+
       // When this device really changed the file, first make sure no other device changed the server's version
       // 本机确实改过时，先确认服务端没被别的设备改过，否则不覆盖
       if (baseHash !== null && contentHash !== baseHash && !plugin.settings.cloudPreviewEnabled) {
-        const server = await findUploadConflict(plugin, file.path, baseHash, contentHash, { size: stat.size, mtime: stat.mtime });
+        const server = await findUploadConflict(plugin, file.path, baseHash, contentHash, { size: stat.size, mtime: stat.mtime }, serverInfo);
         if (server) {
           if (keptConflictCopies.get(file.path) !== `${server.contentHash}|${contentHash}`) {
             const copyPath = await keepConflictCopy(plugin, file);

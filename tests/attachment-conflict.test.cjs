@@ -117,5 +117,20 @@ function fixture(p){
   f.plugin.fileDownloadSessions.set('e',s);
   await m.exports.testComplete(s,f.plugin);
   assert.equal(f.copies.length,0,'precision only: no conflict copy');}
+ // 9. The server already holds exactly this content: record it, don't announce it (the server would answer the
+ // upload check without a path, and the upload would end as "acknowledgement unavailable").
+ for(const [name,base] of [['new to this device',null],['changed since the last sync, server has the same change','h1']]){
+  const f=fixture('doc.pdf');f.files.set('doc.pdf',new TFile('doc.pdf',[2],9000));if(base)f.synced.set('doc.pdf',base);localHash='h2';
+  f.plugin.lastSyncMtime=new Map();serverInfo={path:'doc.pdf',contentHash:'h2',mtime:7000,size:1,ctime:1};serverError=null;
+  await m.exports.fileModify(f.files.get('doc.pdf'),f.plugin,true);
+  assert.equal(f.sent.filter(x=>x[0]==='FileUploadCheck').length,0,name+': not announced');
+  assert.equal(f.copies.length,0,name+': no copy');
+  assert.equal(f.synced.get('doc.pdf'),'h2',name+': recorded as synced');
+  assert.equal(f.plugin.pendingUploadHashes.has('doc.pdf'),false,name+': nothing pending');}
+ // 10. New file the server doesn't have, or the lookup fails: announced as before.
+ for(const [name,info,err] of [['not on the server',null,new Error('HTTP 404')],['server has other content',{path:'doc.pdf',contentHash:'h9',mtime:7000,size:1,ctime:1},null]]){
+  const f=fixture('doc.pdf');f.files.set('doc.pdf',new TFile('doc.pdf',[2],9000));localHash='h2';serverInfo=info;serverError=err;
+  await m.exports.fileModify(f.files.get('doc.pdf'),f.plugin,true);
+  assert.equal(f.sent.filter(x=>x[0]==='FileUploadCheck').length,1,name+': announced');}
  console.log('attachment conflict tests passed');
 })().catch(e=>{console.error(e);process.exitCode=1;});

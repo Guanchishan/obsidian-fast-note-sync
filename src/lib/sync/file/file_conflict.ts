@@ -107,11 +107,12 @@ export const findUploadConflict = async (
   baseHash: string,
   contentHash: string,
   local?: { size: number; mtime: number },
+  prefetched?: FileInfoResponse | null,
 ): Promise<FileInfoResponse | null> => {
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), FILE_CONFLICT_CHECK_TIMEOUT_MS);
   try {
-    const info = await new HttpApiService(plugin).getFileInfo(path, controller.signal);
+    const info = prefetched !== undefined ? prefetched : await new HttpApiService(plugin).getFileInfo(path, controller.signal);
     if (!info || !info.contentHash || info.isRecycle === true || info.path !== path) return null;
     if (info.contentHash === baseHash || info.contentHash === contentHash) return null;
     // The server's mtime is still the one this device last synced; only the hash format differs. Not a conflict.
@@ -130,6 +131,40 @@ export const findUploadConflict = async (
     window.clearTimeout(timer);
   }
 };
+
+/**
+ * Look up the server's record of an attachment. Returns null when there is none or the lookup failed; a file
+ * that is new to the server is not an error, so nothing is logged for it.
+ * 查询服务端的附件记录。没有记录或查询失败时返回 null；服务端还没有这个文件不算错误，不记日志。
+ * @param plugin Plugin instance / 插件实例
+ * @param path File path / 文件路径
+ * @returns Server record or null / 服务端记录或 null
+ */
+export const fetchServerFile = async (plugin: FastSync, path: string): Promise<FileInfoResponse | null> => {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), FILE_CONFLICT_CHECK_TIMEOUT_MS);
+  try {
+    const info = await new HttpApiService(plugin).getFileInfo(path, controller.signal);
+    if (!info || info.isRecycle === true || info.path !== path) return null;
+    return info;
+  } catch {
+    return null;
+  } finally {
+    window.clearTimeout(timer);
+  }
+};
+
+/**
+ * The server already holds exactly this content (same hash and size). The server answers an upload check for such
+ * a file with "no update" and no path, so the upload would wait for an acknowledgement that never comes and end
+ * as a failure after its retries.
+ * 服务端已经有一模一样的内容（哈希和大小都相同）。这种文件的上传检查，服务端只回「无需更新」且不带路径，
+ * 上传会一直等不到确认，重试几次后记为失败。
+ */
+export const serverHoldsSameContent = (
+  info: FileInfoResponse | null,
+  local: { contentHash: string; size: number },
+): boolean => !!info && !!info.contentHash && info.contentHash === local.contentHash && (typeof info.size !== "number" || info.size === local.size);
 
 /**
  * The local file looks like the leftover of an interrupted download: its size is a whole multiple of 512 KiB
