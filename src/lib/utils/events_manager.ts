@@ -37,11 +37,20 @@ export class EventManager {
    * Registers vault, workspace, and window event listeners along with unload cleanup.
    * 注册 Vault、工作区与窗口事件监听器以及卸载时的清理逻辑。
    */
-  public registerEvents() {
+  public registerEvents(attempt: number = 0) {
     // Check whether the file hash manager is ready before registering listeners.
-    // 添加哈希表就绪检查。
+    // On a large vault it can take seconds to load; returning here for good would leave the vault without
+    // watchers for the whole session and drop every local file event silently. Retry every second for
+    // up to 30 minutes instead, and only give up after that.
+    // 添加哈希表就绪检查。大库上 fileHashManager 加载较慢，若此刻未就绪就直接返回，整个会话都不会注册监听，
+    // 所有本地文件事件都被静默丢弃。改为每秒重试、最多 30 分钟，超过才放弃。
     if (!this.plugin.fileHashManager || !this.plugin.fileHashManager.isReady()) {
-      dump("EventManager: file hash manager not ready, skipping event registration")
+      if (attempt < 1800) {
+        if (attempt === 0) dump("EventManager: fileHashManager not ready, retrying event registration")
+        window.setTimeout(() => this.registerEvents(attempt + 1), 1000)
+      } else {
+        dump("EventManager: fileHashManager never became ready, vault watchers NOT registered")
+      }
       return
     }
 
@@ -186,10 +195,32 @@ export class EventManager {
     }
   }
 
+  /**
+   * While the WebSocket is not authenticated, keep the vault event in memory and retry it once a second for up
+   * to 10 minutes instead of dropping it. A dropped local change is neither reported nor recorded as deleted,
+   * and the next full sync would then bring the old remote version back.
+   * WebSocket 未认证时 vault 事件不应静默丢弃：否则断线期间的本地修改既不上报也无删除记录，下一轮全量对账会把远端旧文件回灌。
+   * 这里在内存中每秒重试一次、最多 10 分钟，超时才记录并放弃。
+   */
+  private retryWhenAuthed(eventName: string, file: TAbstractFile, handler: (f: TAbstractFile) => void, attempt: number) {
+    if (attempt >= 600) {
+      dump(`EventManager: ${eventName} dropped after ${attempt} retries (websocket not authed): ${file.path}`)
+      return
+    }
+    window.setTimeout(() => {
+      if (!this.plugin.websocket || !this.plugin.websocket.isAuth) {
+        this.retryWhenAuthed(eventName, file, handler, attempt + 1)
+      } else {
+        handler(file)
+      }
+    }, 1000)
+  }
+
   private watchModify = (file: TAbstractFile, ctx?: unknown) => {
     // Verify WebSocket authentication status.
     // 检查 WebSocket 认证状态。
     if (!this.plugin.websocket || !this.plugin.websocket.isAuth) {
+      this.retryWhenAuthed("modify", file, this.watchModify, 0)
       return
     }
     if (this.plugin.settings.manualSyncEnabled || this.plugin.settings.readonlySyncEnabled) return
@@ -218,6 +249,7 @@ export class EventManager {
     // Verify WebSocket authentication status.
     // 检查 WebSocket 认证状态。
     if (!this.plugin.websocket || !this.plugin.websocket.isAuth) {
+      this.retryWhenAuthed("delete", file, this.watchDelete, 0)
       return
     }
     if (this.plugin.settings.manualSyncEnabled || this.plugin.settings.readonlySyncEnabled) return
@@ -239,6 +271,7 @@ export class EventManager {
     // Verify WebSocket authentication status.
     // 检查 WebSocket 认证状态。
     if (!this.plugin.websocket || !this.plugin.websocket.isAuth) {
+      this.retryWhenAuthed("rename", file, (f) => this.watchRename(f, oldFile), 0)
       return
     }
     if (this.plugin.settings.manualSyncEnabled || this.plugin.settings.readonlySyncEnabled) return
@@ -357,10 +390,12 @@ export class EventManager {
    * @param task Task callback to execute (sync or async) / 待执行的任务（支持 async）
    * @param delayset Extra delay in milliseconds / 额外延迟时间（毫秒）
    */
-  private runWithDelay(key: string, task: () => void | Promise<void>, delayset: number = 0) {
-    // Cancel any existing timer for the same key before scheduling a new one.
-    // 如果已有相同 key 的定时器，先清除。
-    if (this.rawEventTimers.has(key)) {
+  private runWithDelay(key: string, task: () => void | Promise<void>, delayset: number = 0, lockRequeue: number = 0) {
+    // Cancel any existing timer for the same key before scheduling a new one. Requeued tasks are kept there too,
+    // so one path keeps only its latest task.
+    // 如果已有相同 key 的定时器，先清除（重新入队的任务也在其中，所以同一路径只保留最新的一个）。
+    const hadPending = this.rawEventTimers.has(key)
+    if (hadPending) {
       window.clearTimeout(this.rawEventTimers.get(key))
       this.rawEventTimers.delete(key)
     }
@@ -368,33 +403,57 @@ export class EventManager {
     let delay = this.plugin.settings.syncUpdateDelay || 0
     delay = delay + delayset
 
-    if (delay <= 0) {
-      // Acquire the lock even for immediate execution to avoid races; retry 3 times at 50ms intervals.
-      // 立即执行也需要加锁，以防与其他异步任务冲突；如果获取锁失败，尝试重试 3 次，每次 50ms。
+    // withLock returns null when the lock could not be taken and the task was dropped. Requeue it a second later,
+    // up to 60 times (about a minute), so vault events are not swallowed during a sync storm.
+    // Each appended chunk of a download write fires a modify event. A busy path is therefore not tried at all:
+    // it keeps a single requeue timer that newer events replace, instead of hundreds of lock failures in the log.
+    // withLock 返回 null 表示抢锁失败、任务被丢弃：此时 1 秒后重新入队，最多 60 次（约 1 分钟），避免同步风暴期间的事件被吞掉。
+    // 下载写盘时每追加一片都会触发 modify 事件，所以路径被占用时不去抢锁，只为该路径保留一个重排定时器，新事件会替换它。
+    const requeue = () => {
+      // A newer event for this path arrived while waiting for the lock and is already queued.
+      // 等锁期间来了更新的事件：它已经排好，这个就不必再排。
+      if (this.rawEventTimers.has(key)) return
+      if (lockRequeue < 60) {
+        if (!hadPending && lockRequeue === 0) dump(`EventManager: ${key} is busy, the event will run once it is free`)
+        const requeueTimer = window.setTimeout(() => {
+          this.rawEventTimers.delete(key)
+          this.runWithDelay(key, task, delayset, lockRequeue + 1)
+        }, 1000)
+        this.rawEventTimers.set(key, requeueTimer)
+      } else {
+        dump(`EventManager: task dropped after ${lockRequeue} lock requeues: ${key}`)
+      }
+    }
+
+    const runLocked = (maxRetries: number, retryInterval: number) => {
+      if (this.plugin.lockManager.isLocked(key)) {
+        requeue()
+        return
+      }
       void this.plugin.lockManager.withLock(
         key,
         async () => {
           await task()
         },
-        { maxRetries: 3, retryInterval: 50 },
-      )
+        { maxRetries, retryInterval },
+      ).then((result) => {
+        if (result === null) requeue()
+      })
+    }
+
+    if (delay <= 0) {
+      // Acquire the lock even for immediate execution to avoid races; retry 3 times at 50ms intervals.
+      // 立即执行也需要加锁，以防与其他异步任务冲突；如果获取锁失败，尝试重试 3 次，每次 50ms。
+      runLocked(3, 50)
       return
     }
 
     const timer = window.setTimeout(() => {
-      void (async () => {
-        this.rawEventTimers.delete(key)
+      this.rawEventTimers.delete(key)
 
-        // Acquire the lock with retries to handle concurrent remote sync writes to the same file.
-        // 执行任务时加锁并带重试逻辑，以应对可能正好有远程同步在写该文件的情况。
-        await this.plugin.lockManager.withLock(
-          key,
-          async () => {
-            await task()
-          },
-          { maxRetries: 5, retryInterval: 100 },
-        )
-      })()
+      // Acquire the lock with retries to handle concurrent remote sync writes to the same file.
+      // 执行任务时加锁并带重试逻辑，以应对可能正好有远程同步在写该文件的情况。
+      runLocked(5, 100)
     }, delay)
 
     this.rawEventTimers.set(key, timer)

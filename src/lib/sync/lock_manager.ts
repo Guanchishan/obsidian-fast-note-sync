@@ -60,6 +60,15 @@ export class LockManager {
     }
 
     /**
+     * Whether the key is held right now (no wait, no retry).
+     * 该标识当前是否被占用（不等待、不重试）。
+     * @param key Lock identifier / 锁的标识
+     */
+    public isLocked(key: string): boolean {
+        return this.fallbackLocks?.has(key) ?? false;
+    }
+
+    /**
      * Execute a task while holding the lock for the given key.
      * 带锁执行任务。
      * @param key Lock identifier / 锁的标识
