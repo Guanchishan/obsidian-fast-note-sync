@@ -62,6 +62,7 @@ import {
 import {
   findTruncatedLeftover,
   findUploadConflict,
+  holdsIncomingVersion,
   keepConflictCopy,
   keptConflictCopies,
   unsyncedLocalHash,
@@ -472,7 +473,7 @@ export const fileModify = async function (
       // When this device really changed the file, first make sure no other device changed the server's version
       // 本机确实改过时，先确认服务端没被别的设备改过，否则不覆盖
       if (baseHash !== null && contentHash !== baseHash && !plugin.settings.cloudPreviewEnabled) {
-        const server = await findUploadConflict(plugin, file.path, baseHash, contentHash);
+        const server = await findUploadConflict(plugin, file.path, baseHash, contentHash, { size: stat.size, mtime: stat.mtime });
         if (server) {
           if (keptConflictCopies.get(file.path) !== `${server.contentHash}|${contentHash}`) {
             const copyPath = await keepConflictCopy(plugin, file);
@@ -1909,7 +1910,7 @@ const handleFileChunkDownloadComplete = async function (session: FileDownloadSes
         if (changed) window.setTimeout(() => { void fileModify(changed, plugin, false); }, 0);
         throw new Error("Download skipped: local file changed after the interrupted download");
       }
-      if (state === "edited") await store.keepEdited(plugin, normalizedPath);
+      if (state === "edited" && !(await holdsIncomingVersion(plugin, normalizedPath, session))) await store.keepEdited(plugin, normalizedPath);
       // A local change made since the last sync and not uploaded yet is kept as a copy before the overwrite,
       // so another device's version doesn't silently replace it.
       // 本机在上次同步后改过、还没上传成功的版本，覆盖前先另存，免得别的设备的版本把它直接盖掉

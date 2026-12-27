@@ -44,7 +44,7 @@ function fixture(p){
  const conflictName=/^pic\.conflict\.\d{14}\.png$/;
  // 1. Upload side: local h2 over base h1, server has h3 from another device.
  {const f=fixture('pic.png');f.files.set('pic.png',new TFile('pic.png',[2],900));f.synced.set('pic.png','h1');localHash='h2';
-  serverInfo={path:'pic.png',contentHash:'h3',mtime:800,size:1,ctime:1};serverError=null;
+  serverInfo={path:'pic.png',contentHash:'h3',mtime:5800,size:1,ctime:1};serverError=null;
   await m.exports.fileModify(f.files.get('pic.png'),f.plugin,true);
   assert.equal(f.copies.length,1,'local version kept');assert.match(f.copies[0],conflictName);
   assert.equal(f.sent.filter(x=>x[0]==='FileUploadCheck').length,0,'server version not overwritten');
@@ -54,20 +54,20 @@ function fixture(p){
   await m.exports.fileModify(f.files.get('pic.png'),f.plugin,true);
   assert.equal(f.copies.length,1,'no second copy for the same conflict');}
  // 2. Server unchanged since the last sync: plain upload.
- for(const [name,info,err] of [['server at base',{path:'pic.png',contentHash:'h1',mtime:800,size:1},null],['same mtime, other hash format',{path:'pic.png',contentHash:'hX',mtime:500,size:1},null],['lookup failed',null,new Error('offline')]]){
+ for(const [name,info,err] of [['server at base',{path:'pic.png',contentHash:'h1',mtime:5800,size:1},null],['same mtime, other hash format',{path:'pic.png',contentHash:'hX',mtime:500,size:1},null],['lookup failed',null,new Error('offline')]]){
   const f=fixture('pic.png');f.files.set('pic.png',new TFile('pic.png',[2],900));f.synced.set('pic.png','h1');localHash='h2';serverInfo=info;serverError=err;
   await m.exports.fileModify(f.files.get('pic.png'),f.plugin,true);
   assert.equal(f.copies.length,0,name+': no copy');
   assert.equal(f.sent.filter(x=>x[0]==='FileUploadCheck').length,1,name+': uploads as before');}
  // 3. JSON data files keep their copy in this plugin's folder.
  {const p='side-note-data/a.json';const f=fixture(p);f.files.set(p,new TFile(p,[2],900));f.synced.set(p,'h1');localHash='h2';
-  serverInfo={path:p,contentHash:'h3',mtime:800,size:1};serverError=null;
+  serverInfo={path:p,contentHash:'h3',mtime:5800,size:1};serverError=null;
   await m.exports.fileModify(f.files.get(p),f.plugin,true);
   assert.equal(f.copies.length,0);assert.equal(f.adapterCopies.length,1);
   assert.match(f.adapterCopies[0][1],/^\.obsidian\/plugins\/fns\/conflict-files\/side-note-data__a\.conflict\.\d{14}\.json$/);}
  // 4. Download side: an unsynced local change is kept before the server's version is written.
  for(const [name,local,expectCopy] of [['unsynced local change','h2',true],['unchanged local file','h1',false]]){
-  const f=fixture('pic.png');const file=new TFile('pic.png',[local==='h1'?1:2],local==='h1'?500:900);f.files.set('pic.png',file);f.synced.set('pic.png','h1');
+  const f=fixture('pic.png');const file=new TFile('pic.png',[local==='h1'?1:2],local==='h1'?500:9000);f.files.set('pic.png',file);f.synced.set('pic.png','h1');
   if(local==='h1')f.hashes.set('pic.png',{hash:'h1',mtime:500,size:1});localHash=local;
   const s={commitGuard:await m.exports.testCapture(f.plugin,'pic.png'),path:'pic.png',sessionId:'a',contentHash:'h4',ctime:1,mtime:60,lastTime:1000,size:1,totalChunks:1,chunks:new Map([[0,Uint8Array.from([3]).buffer]]),pageIndex:1};
   f.plugin.fileDownloadSessions.set('a',s);
@@ -77,7 +77,7 @@ function fixture(p){
   assert.deepEqual(f.files.get('pic.png').bytes,[3],name+': server version written');}
  // 5. Download side, old-algorithm records (2.4.0.10 made needless copies of big recordings this way):
  // the local file is the server's version, but its new-algorithm hash matches neither the stored base nor the server.
- for(const [name,stat,variants] of [['same size and mtime as the server',{mtime:60},[]],['legacy hash equals the base',{mtime:900},['hOLD']],['legacy hash equals the server',{mtime:900},['h4']]]){
+ for(const [name,stat,variants] of [['same size and mtime as the server',{mtime:60},[]],['legacy hash equals the base',{mtime:9000},['hOLD']],['legacy hash equals the server',{mtime:9000},['h4']]]){
   const f=fixture('rec.mp4');const file=new TFile('rec.mp4',[2],stat.mtime);f.files.set('rec.mp4',file);f.synced.set('rec.mp4','hOLD');localHash='hNEW';legacy=variants;
   f.plugin.lastSyncMtime=new Map();
   const s={commitGuard:await m.exports.testCapture(f.plugin,'rec.mp4'),path:'rec.mp4',sessionId:'b',contentHash:'h4',ctime:1,mtime:60,lastTime:1000,size:1,totalChunks:1,chunks:new Map([[0,Uint8Array.from([3]).buffer]]),pageIndex:1};
@@ -87,12 +87,35 @@ function fixture(p){
   assert.deepEqual(f.files.get('rec.mp4').bytes,[3],name+': server version written');}
  legacy=[];
  // A real local change on a big file is still kept.
- {const f=fixture('rec.mp4');f.files.set('rec.mp4',new TFile('rec.mp4',[2],900));f.synced.set('rec.mp4','hOLD');localHash='hNEW';legacy=['hOTHER'];
+ {const f=fixture('rec.mp4');f.files.set('rec.mp4',new TFile('rec.mp4',[2],9000));f.synced.set('rec.mp4','hOLD');localHash='hNEW';legacy=['hOTHER'];
   f.plugin.lastSyncMtime=new Map();
   const s={commitGuard:await m.exports.testCapture(f.plugin,'rec.mp4'),path:'rec.mp4',sessionId:'c',contentHash:'h4',ctime:1,mtime:60,lastTime:1000,size:1,totalChunks:1,chunks:new Map([[0,Uint8Array.from([3]).buffer]]),pageIndex:1};
   f.plugin.fileDownloadSessions.set('c',s);
   await m.exports.testComplete(s,f.plugin);
   assert.equal(f.copies.length,1,'real change: copy kept');}
  legacy=[];
+ // 6. Upload side after a full sync (2.5.1.1 made copies of unchanged big files this way):
+ // the server's record is the same version, only stored with an older hash algorithm or with whole-second mtimes.
+ for(const [name,info,variants] of [['server hash is the legacy hash of this content',{path:'pic.png',contentHash:'h3',mtime:5800,size:1,ctime:1},['h3']],['same size, mtime differs only in precision',{path:'pic.png',contentHash:'h3',mtime:922,size:1,ctime:1},[]]]){
+  const f=fixture('pic.png');f.files.set('pic.png',new TFile('pic.png',[2],900));f.synced.set('pic.png','h1');localHash='h2';legacy=variants;
+  f.plugin.lastSyncMtime=new Map();serverInfo=info;serverError=null;
+  await m.exports.fileModify(f.files.get('pic.png'),f.plugin,true);
+  assert.equal(f.copies.length,0,name+': no conflict copy');
+  assert.equal(f.sent.filter(x=>x[0]==='FileChunkDownload').length,0,name+': server version not requested');
+  assert.equal(f.sent.filter(x=>x[0]==='FileUploadCheck').length,1,name+': uploads as before');}
+ legacy=[];
+ // 7. Download side: the cached hash for this stat is stale, but the content is already the incoming version.
+ {const f=fixture('pic.png');f.files.set('pic.png',new TFile('pic.png',[2],9000));f.synced.set('pic.png','h1');
+  f.hashes.set('pic.png',{hash:'hSTALE',mtime:9000,size:1});localHash='h4';f.plugin.lastSyncMtime=new Map();
+  const s={commitGuard:await m.exports.testCapture(f.plugin,'pic.png'),path:'pic.png',sessionId:'d',contentHash:'h4',ctime:1,mtime:60,lastTime:1000,size:1,totalChunks:1,chunks:new Map([[0,Uint8Array.from([3]).buffer]]),pageIndex:1};
+  f.plugin.fileDownloadSessions.set('d',s);
+  await m.exports.testComplete(s,f.plugin);
+  assert.equal(f.copies.length,0,'stale cache: no conflict copy');}
+ // 8. Download side: same size, incoming mtime has milliseconds the local file system dropped.
+ {const f=fixture('scan.png');f.files.set('scan.png',new TFile('scan.png',[2],9000));f.synced.set('scan.png','h1');localHash='h2';f.plugin.lastSyncMtime=new Map();
+  const s={commitGuard:await m.exports.testCapture(f.plugin,'scan.png'),path:'scan.png',sessionId:'e',contentHash:'h4',ctime:1,mtime:9022,lastTime:1000,size:1,totalChunks:1,chunks:new Map([[0,Uint8Array.from([3]).buffer]]),pageIndex:1};
+  f.plugin.fileDownloadSessions.set('e',s);
+  await m.exports.testComplete(s,f.plugin);
+  assert.equal(f.copies.length,0,'precision only: no conflict copy');}
  console.log('attachment conflict tests passed');
 })().catch(e=>{console.error(e);process.exitCode=1;});

@@ -1082,6 +1082,24 @@ const getPersistedMarker = (store, filePath) => {
     assert.equal(await operatorFile.recoverInterruptedDownloads(fx.plugin), 1, "a newer server version gets its own tries");
   });
 
+  // 26. 被标记的文件已经是要下载的那一版（例如另一台设备同步来的同一份）：不另存冲突副本
+  // The marked file already is the incoming version (the same content arrived another way): no conflict copy.
+  await runGroup(
+    26,
+    "A marked file that already holds the incoming version gets no conflict copy",
+    "带标记的文件已是要下载的版本时不另存冲突副本",
+    async () => {
+    const chunks = makeThreeChunks();
+    const fx = createFixture({ existing: makeBytes(1000, 1) });
+    fx.store.set("pendingDownloadCommits", marker({ leftover: { size: 1000, mtime: 100 } }));
+    userWrites(fx, concatChunks(chunks), 9000);
+    assert.equal(await operatorFile.inspectDownloadCommit(fx.plugin, "rec.m4a"), "edited");
+    await operatorFile.testComplete(await fx.createSession(chunks), fx.plugin);
+    assert.equal(conflictCopies(fx).length, 0, "no duplicate copy");
+    assert.ok(sameBytes(fx.files.get("rec.m4a").data, concatChunks(chunks)));
+    assert.equal(operatorFile.hasPendingDownloadCommit(fx.plugin, "rec.m4a"), false);
+  });
+
   console.log(`SUMMARY  Big download commit tests passed (${passedGroups} groups) / 大附件分片落盘测试全部通过（共 ${passedGroups} 组）`);
 })().catch((err) => {
   console.error(err);

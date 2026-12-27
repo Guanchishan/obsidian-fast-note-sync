@@ -20,6 +20,29 @@ export const FILE_CONFLICT_CHECK_TIMEOUT_MS = 10000;
 export const TRUNCATION_STEP_BYTES = 512 * 1024;
 
 /**
+ * Some file systems and older records keep mtimes in whole seconds while others keep milliseconds. Two versions
+ * of the same size whose mtimes are less than this apart are taken to be the same version.
+ * 有的文件系统和旧记录只存到秒，有的存到毫秒。大小相同、修改时间相差不到这个值的两个版本当作同一版。
+ */
+export const MTIME_PRECISION_MS = 1000;
+
+/**
+ * Same size and mtimes less than a second apart: the same version stored with a different time precision.
+ * 大小相同、修改时间相差不到一秒：同一版本，只是时间精度不同。
+ */
+export const sameVersionStamp = (
+  a: { size?: number; mtime?: number },
+  b: { size?: number; mtime?: number },
+): boolean =>
+  typeof a.size === "number" &&
+  a.size === b.size &&
+  typeof a.mtime === "number" &&
+  typeof b.mtime === "number" &&
+  a.mtime > 0 &&
+  b.mtime > 0 &&
+  Math.abs(a.mtime - b.mtime) < MTIME_PRECISION_MS;
+
+/**
  * The server version a conflict copy was already kept for (`<server hash>|<local hash>` per path), so a failed
  * download doesn't make a new copy every round.
  * 已为哪个服务端版本留过冲突副本（每个路径记 `<服务端哈希>|<本机哈希>`），避免下载失败后每轮同步都再复制一份。
@@ -83,6 +106,7 @@ export const findUploadConflict = async (
   path: string,
   baseHash: string,
   contentHash: string,
+  local?: { size: number; mtime: number },
 ): Promise<FileInfoResponse | null> => {
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), FILE_CONFLICT_CHECK_TIMEOUT_MS);
@@ -94,6 +118,10 @@ export const findUploadConflict = async (
     // 服务端修改时间仍是本机上次同步时的时间，只是哈希算法不同造成字串不同，不算冲突
     const syncedMtime = plugin.lastSyncMtime.get(path);
     if (syncedMtime !== undefined && info.mtime === syncedMtime) return null;
+    // The server holds the same version: same size, mtime only differs in precision / 服务端就是这一版：大小相同，时间只差精度
+    if (local && sameVersionStamp(local, info)) return null;
+    // The server's hash was made with an older algorithm from this very content / 服务端的哈希是旧算法从同一份内容算出的
+    if (await matchesLegacyHash(plugin, path, [info.contentHash])) return null;
     return info;
   } catch (e) {
     dump(`File conflict check skipped (server lookup failed): ${path}`, e instanceof Error ? e.message : String(e));
@@ -181,6 +209,8 @@ export const unsyncedLocalHash = async (
   if (!stat) return null;
   // Same size and mtime as the incoming version: already that version / 大小和修改时间都和要下载的版本一样：本机已经是这个版本
   if (incoming.mtime > 0 && stat.size === incoming.size && stat.mtime === incoming.mtime) return null;
+  // Same size, mtime only differs in precision (seconds against milliseconds) / 大小相同，时间只差精度（秒与毫秒）
+  if (sameVersionStamp(stat, incoming)) return null;
   // A truncated leftover is not the user's change; no copy / 被打断的下载留下的残缺文件，不是用户的修改，不必另存
   if (stat.size >= TRUNCATION_STEP_BYTES && stat.size % TRUNCATION_STEP_BYTES === 0 && stat.size < incoming.size) return null;
   const syncedMtime = plugin.lastSyncMtime.get(path);
@@ -188,8 +218,41 @@ export const unsyncedLocalHash = async (
   let hash = plugin.fileHashManager.getValidHash(path, stat.mtime, stat.size);
   if (hash === null) hash = (await hashFileWithStat(plugin.app, path)).hash;
   if (hash === base || (incoming.hash && hash === incoming.hash)) return null;
+  // A cached hash can be stale or from another algorithm: decide on the content itself before keeping a copy
+  // 缓存的哈希可能过时或是别的算法算的：另存副本前按内容本身再判断一次
+  const fresh = (await hashFileWithStat(plugin.app, path)).hash;
+  if (fresh !== hash) {
+    hash = fresh;
+    if (hash === base || (incoming.hash && hash === incoming.hash)) return null;
+  }
   // The record may come from an older hash algorithm: if the old algorithm gives the same value, nothing changed
   // 旧记录可能是旧算法算的：用旧算法再算一次，相同就说明内容没变，不是冲突
   if (await matchesLegacyHash(plugin, path, [base, incoming.hash])) return null;
   return hash;
+};
+
+/**
+ * The local file already holds the version about to be downloaded (same size and, by content, the same hash),
+ * so keeping a copy of it would only make a duplicate.
+ * 本地文件已经是要下载的这一版（大小相同、按内容算的哈希也相同），另存副本只会多出一份重复的文件。
+ * @param plugin Plugin instance / 插件实例
+ * @param path File path / 文件路径
+ * @param incoming Incoming version / 要下载的版本
+ * @returns True when the local file is the incoming version / 本地已是要下载的版本时返回 true
+ */
+export const holdsIncomingVersion = async (
+  plugin: FastSync,
+  path: string,
+  incoming: { contentHash?: string; size: number },
+): Promise<boolean> => {
+  if (!incoming.contentHash) return false;
+  try {
+    const stat = await plugin.app.vault.adapter.stat(path);
+    if (!stat || stat.size !== incoming.size) return false;
+    if ((await hashFileWithStat(plugin.app, path)).hash === incoming.contentHash) return true;
+    return await matchesLegacyHash(plugin, path, [incoming.contentHash]);
+  } catch (e) {
+    dump(`Local version check skipped: ${path}`, e instanceof Error ? e.message : String(e));
+    return false;
+  }
 };
