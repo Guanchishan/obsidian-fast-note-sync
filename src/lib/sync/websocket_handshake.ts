@@ -8,6 +8,7 @@ import { CLIENT_TYPE } from "../utils/types";
 import type FastSync from "../../main";
 import { $ } from "../../i18n/lang";
 import type { StructuredMessageData } from "./websocket_types";
+import { FORK_BUILD } from "../utils/fork_build";
 import { formatAuthorizationError } from "./websocket_error_handler";
 
 /**
@@ -54,7 +55,10 @@ export class WebSocketHandshakeCoordinator {
       "&clientVersion=" +
       clientVersion +
       useProtoParam +
-      negotiationParams
+      negotiationParams +
+      // Unknown query parameters are ignored by the server; this makes the fork build visible
+      // in the connection log line on every device.
+      "&forkBuild=" + FORK_BUILD
     );
   }
 

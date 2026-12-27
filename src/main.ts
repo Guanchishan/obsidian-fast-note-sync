@@ -33,6 +33,7 @@ import { RuntimeConfig } from "./lib/sync/runtime_config";
 import { $ } from "./i18n/lang";
 import { SsoImportModal } from "./views/sso-import-modal";
 import { StatusBarManager } from "./lib/ui/status_bar_manager";
+import { FORK_BUILD } from "./lib/utils/fork_build";
 import { SyncProgressTracker } from "./lib/sync/sync_progress_tracker";
 
 
@@ -952,6 +953,8 @@ export default class FastSync extends Plugin {
 
     // Register custom colored icons.
     // 注册自定义颜色图标。
+    dump(`Fast Note Sync ${this.manifest.version}, fork build ${FORK_BUILD}`)
+
     resetFileOperations()
     const colors = {
       'note': '#08b94e',
