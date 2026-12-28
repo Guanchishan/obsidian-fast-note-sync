@@ -41,6 +41,19 @@ const helpers = {
     return { hash: await helpers.hashFileAsync(app, filePath), mtime, size };
   },
   hashFileLegacyVariants: async () => [],
+  // Reads back what the in-memory vault holds / 读回内存 Vault 里的内容
+  FileRangeReader: class {
+    constructor(app, filePath) {
+      this.app = app;
+      this.path = filePath;
+    }
+    async read(offset, length) {
+      const data = this.app.vault.getFileByPath(this.path)?.data ?? new Uint8Array(0);
+      if (offset + length > data.byteLength) throw new Error("File ended early");
+      return data.slice(offset, offset + length);
+    }
+    close() {}
+  },
 };
 
 const operatorFile = loadTsModule(
@@ -295,6 +308,7 @@ function createFixture({ withAppend = true, existing = null, readonly = false } 
     sent,
     vault,
     putFile,
+    putTemp: (p, data) => tempFiles.set(p, data),
     createSession,
   };
 }
@@ -1098,6 +1112,97 @@ const getPersistedMarker = (store, filePath) => {
     assert.equal(conflictCopies(fx).length, 0, "no duplicate copy");
     assert.ok(sameBytes(fx.files.get("rec.m4a").data, concatChunks(chunks)));
     assert.equal(operatorFile.hasPendingDownloadCommit(fx.plugin, "rec.m4a"), false);
+  });
+
+  // 27. 两个大文件同时下载完成：一个写完再写另一个，不交替写盘
+  // Two large downloads finishing together: one file is written completely before the other starts.
+  await runGroup(
+    27,
+    "Two large downloads finishing together are written one after the other, never interleaved",
+    "两个大文件同时完成下载时依次写盘，不交替写入",
+    async () => {
+    const chunksA = makeThreeChunks();
+    const chunksB = [makeBytes(2 * MiB, 7), makeBytes(2 * MiB, 8), makeBytes(2 * MiB + 11, 9)];
+    const fx = createFixture({ existing: makeBytes(3 * MiB, 4) });
+    fx.putFile("other.mp4", makeBytes(1000, 5));
+    const order = [];
+    const append = fx.vault.appendBinary;
+    fx.vault.appendBinary = async (file, buf, options) => {
+      order.push(file.path);
+      await new Promise((r) => setTimeout(r, 1));
+      return append(file, buf, options);
+    };
+    const modify = fx.vault.modifyBinary;
+    fx.vault.modifyBinary = async (file, buf, options) => {
+      order.push(file.path);
+      await new Promise((r) => setTimeout(r, 1));
+      return modify(file, buf, options);
+    };
+    const sessionA = await fx.createSession(chunksA);
+    const sessionB = {
+      path: "other.mp4",
+      sessionId: "s2",
+      contentHash: "hB",
+      ctime: 1,
+      mtime: 7000,
+      lastTime: 1000,
+      size: chunksB.reduce((sum, c) => sum + c.byteLength, 0),
+      totalChunks: chunksB.length,
+      pageIndex: 1,
+      tempDir: ".plugin/temp-chunks/s2",
+      downloadedChunks: new Set(chunksB.map((_, i) => i)),
+    };
+    chunksB.forEach((chunk, i) => fx.putTemp(`${sessionB.tempDir}/${i}.bin`, chunk));
+    fx.plugin.fileDownloadSessions.set("s2", sessionB);
+
+    await Promise.all([operatorFile.testComplete(sessionA, fx.plugin), operatorFile.testComplete(sessionB, fx.plugin)]);
+
+    const firstB = order.indexOf("other.mp4");
+    assert.ok(firstB > 0, "both files written");
+    assert.ok(order.slice(0, firstB).every((p) => p === "rec.m4a"), "the first file is finished before the second starts");
+    assert.ok(order.slice(firstB).every((p) => p === "other.mp4"), "no write of the first file after the second started");
+    assert.ok(sameBytes(fx.files.get("rec.m4a").data, concatChunks(chunksA)), "first file intact");
+    assert.ok(sameBytes(fx.files.get("other.mp4").data, concatChunks(chunksB)), "second file intact");
+    assert.equal(fx.files.get("other.mp4").stat.mtime, 7000, "each file keeps its own time");
+    assert.equal(fx.files.get("rec.m4a").stat.mtime, 5000, "each file keeps its own time");
+  });
+
+  // 28. 大小对、但某一片写错了位置：不当作下载完成，保留标记并在之后重新下载
+  // The size is right but one chunk landed wrongly: not taken as done; the marker stays and the file is downloaded again.
+  await runGroup(
+    28,
+    "A write whose size is right but whose content is wrong keeps the marker and is downloaded again",
+    "大小正确但内容写错时保留标记并重新下载",
+    async () => {
+    const chunks = [1, 2, 3, 4, 5, 6].map((seed) => makeBytes(MiB, seed));
+    const fx = createFixture({ existing: makeBytes(3 * MiB, 9) });
+    const append = fx.vault.appendBinary;
+    let appends = 0;
+    fx.vault.appendBinary = async (file, buf, options) => {
+      appends += 1;
+      // The 3rd append (chunk 3) gets another file's bytes of the same length
+      // 第 3 次追加（第 3 片）写进了别的文件的等长数据
+      return append(file, appends === 3 ? makeBytes(buf.byteLength, 42).buffer : buf, options);
+    };
+    const session = await fx.createSession(chunks);
+
+    await operatorFile.testComplete(session, fx.plugin);
+
+    assert.equal(fx.files.get("rec.m4a").data.byteLength, 6 * MiB, "size alone looks right");
+    assert.equal(fx.plugin.fileSyncTasks.failed, 1, "failure counted");
+    assert.equal(fx.cachedHashes.length, 0, "hash not recorded for a wrong write");
+    assert.equal(operatorFile.hasPendingDownloadCommit(fx.plugin, "rec.m4a"), true, "marker kept");
+    await operatorFile.fileModify(fx.files.get("rec.m4a"), fx.plugin, false, true);
+    assert.equal(fx.sent.filter((x) => x[0] === "FileUploadCheck").length, 0, "the wrong file is not uploaded");
+    // The test hash only looks at the size; a real hash of the wrong bytes differs from the server's
+    // 测试用的哈希只看大小；真实哈希对写错的内容与服务端的不同
+    const realHash = helpers.hashFileAsync;
+    helpers.hashFileAsync = async () => "hash-of-wrong-bytes";
+    try {
+      assert.equal(await operatorFile.recoverInterruptedDownloads(fx.plugin), 1, "downloaded again");
+    } finally {
+      helpers.hashFileAsync = realHash;
+    }
   });
 
   console.log(`SUMMARY  Big download commit tests passed (${passedGroups} groups) / 大附件分片落盘测试全部通过（共 ${passedGroups} 组）`);

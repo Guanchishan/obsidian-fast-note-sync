@@ -780,6 +780,55 @@ const readUploadStat = async (plugin: FastSync, path: string): Promise<{ size: n
  * @param data File upload instruction payload / 服务端文件上传指令消息载荷
  * @param plugin Plugin instance / 插件实例
  */
+/**
+ * Read back the first, last and a few middle chunks of a file written chunk by chunk and compare them with the
+ * downloaded chunks. Returns a description of the first chunk that differs, or null when all match.
+ * 读回分片写入的文件的首片、末片和中间几片，与下载的分片比较；返回第一处不一致的说明，全部一致时返回 null。
+ * @param plugin Plugin instance / 插件实例
+ * @param session Download session / 下载会话
+ * @param path Normalized file path / 规范化文件路径
+ */
+const findMisplacedChunk = async (plugin: FastSync, session: FileDownloadSession, path: string): Promise<string | null> => {
+  const total = session.totalChunks;
+  const first = await readDownloadChunk(plugin, session, 0);
+  const last = total > 1 ? await readDownloadChunk(plugin, session, total - 1) : first;
+  if (!first || !last) return "a missing chunk";
+  const chunkSize = first.byteLength;
+  // Middle chunks have known offsets only when all chunks but the last are the same size
+  // 只有除末片外各片等长时，中间各片的位置才确定
+  const uniform = (total - 1) * chunkSize + last.byteLength === session.size;
+  const picks = uniform ? [0, Math.floor(total / 4), Math.floor(total / 2), Math.floor((3 * total) / 4), total - 1] : [0, total - 1];
+  const indices = [...new Set(picks)].sort((a, b) => a - b);
+  const reader = new FileRangeReader(plugin.app, path);
+  try {
+    for (const i of indices) {
+      const chunk = i === 0 ? first : i === total - 1 ? last : await readDownloadChunk(plugin, session, i);
+      if (!chunk) return `chunk ${i} (missing)`;
+      const offset = i === total - 1 ? session.size - chunk.byteLength : i * chunkSize;
+      const expected = new Uint8Array(chunk);
+      const onDisk = await reader.read(offset, expected.byteLength);
+      if (onDisk.byteLength !== expected.byteLength) return `chunk ${i}`;
+      for (let k = 0; k < expected.byteLength; k++) {
+        if (onDisk[k] !== expected[k]) return `chunk ${i}`;
+      }
+    }
+  } finally {
+    reader.close();
+  }
+  return null;
+};
+
+/**
+ * Run streamed (chunk-by-chunk) commits one after another, never two at once.
+ * 分片写盘逐个进行，不同时进行两个。
+ */
+let streamCommitChain: Promise<unknown> = Promise.resolve();
+const runOneStreamCommitAtATime = <T>(fn: () => Promise<T>): Promise<T> => {
+  const run = streamCommitChain.then(fn, fn);
+  streamCommitChain = run.catch(() => undefined);
+  return run;
+};
+
 export const receiveFileUpload = async function (data: FileUploadMessage, plugin: FastSync) {
   if (plugin.settings.syncEnabled == false) return;
 
@@ -1916,7 +1965,7 @@ const handleFileChunkDownloadComplete = async function (session: FileDownloadSes
       }
     }
 
-    await plugin.lockManager.withLock(normalizedPath, async () => {
+    const commitUnderLock = () => plugin.lockManager.withLock(normalizedPath, async () => {
       runtime.downloadGuard.assertCommittable(plugin, session);
       const store = runtime.downloadCommits;
       // Keep the user's version of an earlier leftover before overwriting it; if the earlier write never
@@ -2016,6 +2065,12 @@ const handleFileChunkDownloadComplete = async function (session: FileDownloadSes
           if (!written || written.size !== session.size) {
             throw new Error(`Written file size mismatch: got ${written?.size}, expected ${session.size}`);
           }
+          // The size alone can be right while chunks landed in the wrong place: read some of them back.
+          // 只看大小不够，分片可能写错了位置：读回几片核对。
+          const misplaced = await findMisplacedChunk(plugin, session, normalizedPath);
+          if (misplaced !== null) {
+            throw new Error(`Written file does not match the download at ${misplaced}`);
+          }
         }
       } finally {
         window.setTimeout(() => {
@@ -2042,6 +2097,10 @@ const handleFileChunkDownloadComplete = async function (session: FileDownloadSes
       commit.marked = false;
       dump(`Download complete and hash updated for: ${session.path}`, contentHash);
     }, { maxRetries: 5, retryInterval: 100 });
+    // Large files are written one at a time: on iPad two streamed writes running together once ended up
+    // interleaved, 512 KiB by 512 KiB, in one file.
+    // 大文件一次只写一个：iPad 上两个同时进行的分片写入曾按 512 KiB 交替写进同一个文件。
+    await (streamCommit ? runOneStreamCommitAtATime(commitUnderLock) : commitUnderLock());
 
     runtime.downloadStorage.releaseSessionMemory(session);
     plugin.fileDownloadSessions.delete(session.sessionId);

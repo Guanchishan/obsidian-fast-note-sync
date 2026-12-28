@@ -189,6 +189,8 @@ export class FileRangeReader {
     const response = await this.withTimeout(
       nativeFetch(this.app.vault.adapter.getResourcePath(this.path), {
         headers: { Range: `bytes=${offset}-${offset + length - 1}` },
+        // A file just rewritten must not be answered from a cached copy / 刚改写的文件不能用缓存的旧内容应答
+        cache: "no-store",
         signal: controller.signal,
       }),
     )
