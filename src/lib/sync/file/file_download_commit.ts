@@ -503,6 +503,15 @@ export class FileDownloadCommitStore implements SyncLifecycleParticipant {
   }
 
   /**
+   * Whether a write to this path is still running (including one that stalled and has not returned yet).
+   * 该路径是否还有写盘在进行（包括卡住、尚未返回的那一次）。
+   * @param path Normalized file path / 规范化文件路径
+   */
+  isActive(path: string): boolean {
+    return this.activePaths.has(normalizePath(path));
+  }
+
+  /**
    * Reset attempt counts and cooldown timestamps while keeping all markers intact.
    * 重置所有标记的重试计数与冷却时间，但保留标记本身以继续防止残缺文件上传。
    * @param plugin Plugin instance / 插件实例
@@ -724,6 +733,9 @@ export class FileDownloadCommitStore implements SyncLifecycleParticipant {
         dumpError(`Failed to check interrupted download: ${path}`, e);
       }
 
+      // A write that stalled may still be running: wait until it returns before downloading again
+      // 卡住的写盘可能还在进行：等它返回后再重新下载
+      if (this.activePaths.has(path)) continue;
       const state = await this.inspect(plugin, path);
       if (state === "none") {
         // The user changed the untouched old file: the marker is gone, upload it as an ordinary change

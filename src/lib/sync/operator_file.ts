@@ -823,6 +823,11 @@ const findMisplacedChunk = async (plugin: FastSync, session: FileDownloadSession
  * 分片写盘逐个进行，不同时进行两个。
  */
 let streamCommitChain: Promise<unknown> = Promise.resolve();
+/**
+ * How long one step of a streamed write (reading or writing one chunk) may take before the write is given up.
+ * 分片写盘的一步（读或写一片）最多等多久，超过就放弃这次写盘。
+ */
+const STREAM_COMMIT_STALL_MS = 120 * 1000;
 const runOneStreamCommitAtATime = <T>(fn: () => Promise<T>): Promise<T> => {
   const run = streamCommitChain.then(fn, fn);
   streamCommitChain = run.catch(() => undefined);
@@ -1923,7 +1928,27 @@ const handleFileChunkDownloadComplete = async function (session: FileDownloadSes
   const releaseOwner = (s: FileDownloadSession) => runtime.downloadGuard.release(s);
   const slotKey = session.initialSlotKey || `download_${session.path}`;
   const normalizedPath = normalizePath(session.path);
-  const commit: { marked: boolean; wrote: boolean; previous: DownloadCommitMeta | null } = { marked: false, wrote: false, previous: null };
+  const commit: { marked: boolean; wrote: boolean; previous: DownloadCommitMeta | null; lingering: Promise<unknown> | null } = {
+    marked: false,
+    wrote: false,
+    previous: null,
+    lingering: null,
+  };
+  // One step of a streamed write that does not return within the limit fails the write; the step itself may still
+  // be running, so it is remembered and the path stays busy until it returns.
+  // 分片写盘的某一步超时未返回就判为失败；这一步可能还在进行，记下来，返回之前该路径一直算作写盘中。
+  const step = <T>(work: Promise<T>, what: string): Promise<T> => {
+    let timer = 0;
+    return Promise.race([
+      work,
+      new Promise<never>((_, reject) => {
+        timer = window.setTimeout(() => {
+          commit.lingering = work.catch(() => undefined);
+          reject(new Error(`Writing to disk stalled: no progress for ${STREAM_COMMIT_STALL_MS / 1000} s at ${what}`));
+        }, STREAM_COMMIT_STALL_MS);
+      }),
+    ]).finally(() => window.clearTimeout(timer));
+  };
   try {
     if (isLargeBinarySyncRisk(session.size, plugin)) {
       dump(`Skip assembling large downloaded attachment (${describeBinarySyncLimit(plugin)} limit): ${session.path}`, session.size);
@@ -1968,6 +1993,9 @@ const handleFileChunkDownloadComplete = async function (session: FileDownloadSes
     const commitUnderLock = () => plugin.lockManager.withLock(normalizedPath, async () => {
       runtime.downloadGuard.assertCommittable(plugin, session);
       const store = runtime.downloadCommits;
+      // An earlier write to this file stalled and has not returned yet: don't write over it
+      // 之前对这个文件的写盘卡住了、还没返回：不在它上面再写
+      if (store.isActive(normalizedPath)) throw new Error("Download skipped: an earlier write to this file is still running");
       // Keep the user's version of an earlier leftover before overwriting it; if the earlier write never
       // touched the old file and the user changed it since, the user's file stays.
       // 上次残缺文件若已被用户改过，先另存再覆盖；写入没动到的旧文件若被用户改过，则保留用户版本
@@ -2042,32 +2070,32 @@ const handleFileChunkDownloadComplete = async function (session: FileDownloadSes
             await plugin.app.vault.createBinary(normalizedPath, completeFile.buffer as ArrayBuffer, timeOptions);
           }
         } else {
-          const first = await readDownloadChunk(plugin, session, 0);
+          const first = await step(readDownloadChunk(plugin, session, 0), "reading chunk 0");
           if (!first) throw new Error(`Missing downloaded chunk 0`);
           let file = plugin.app.vault.getFileByPath(normalizedPath);
           if (file) {
             commit.wrote = true;
-            await plugin.app.vault.modifyBinary(file, first);
+            await step(plugin.app.vault.modifyBinary(file, first), "writing chunk 0");
           } else {
             await ensureParentFolder(plugin, normalizedPath);
             runtime.downloadGuard.assertCreateCommittable(plugin, session, normalizedPath, commit, restoreCommit);
             commit.wrote = true;
-            await plugin.app.vault.createBinary(normalizedPath, first);
+            await step(plugin.app.vault.createBinary(normalizedPath, first), "writing chunk 0");
             file = plugin.app.vault.getFileByPath(normalizedPath);
             if (!file) throw new Error(`Created file not found: ${normalizedPath}`);
           }
           for (let i = 1; i < session.totalChunks; i++) {
-            const chunk = await readDownloadChunk(plugin, session, i);
+            const chunk = await step(readDownloadChunk(plugin, session, i), `reading chunk ${i}`);
             if (!chunk) throw new Error(`Missing downloaded chunk ${i}`);
-            await vault.appendBinary!(file, chunk, i === session.totalChunks - 1 ? timeOptions : undefined);
+            await step(vault.appendBinary!(file, chunk, i === session.totalChunks - 1 ? timeOptions : undefined), `writing chunk ${i}`);
           }
-          const written = await plugin.app.vault.adapter.stat(normalizedPath);
+          const written = await step(plugin.app.vault.adapter.stat(normalizedPath), "checking the size");
           if (!written || written.size !== session.size) {
             throw new Error(`Written file size mismatch: got ${written?.size}, expected ${session.size}`);
           }
           // The size alone can be right while chunks landed in the wrong place: read some of them back.
           // 只看大小不够，分片可能写错了位置：读回几片核对。
-          const misplaced = await findMisplacedChunk(plugin, session, normalizedPath);
+          const misplaced = await step(findMisplacedChunk(plugin, session, normalizedPath), "reading chunks back");
           if (misplaced !== null) {
             throw new Error(`Written file does not match the download at ${misplaced}`);
           }
@@ -2129,7 +2157,18 @@ const handleFileChunkDownloadComplete = async function (session: FileDownloadSes
     }
     await runtime.downloadStorage.cleanupSession(plugin, session, releaseOwner, true);
   } finally {
-    runtime.downloadCommits.setActive(normalizedPath, false);
+    const lingering = commit.lingering;
+    if (lingering) {
+      // Keep the path busy until the stalled step returns, then record what it left on disk
+      // 卡住的那一步返回之前该路径保持写盘中，返回后记下它在磁盘上留下的内容
+      void lingering.then(async () => {
+        runtime.downloadCommits.setActive(normalizedPath, false);
+        if (commit.marked) await runtime.downloadCommits.settleFailed(plugin, normalizedPath, true, commit.previous).catch(() => undefined);
+        dump(`Stalled write returned: ${normalizedPath}`);
+      });
+    } else {
+      runtime.downloadCommits.setActive(normalizedPath, false);
+    }
     plugin.concurrencyLimiter.releaseSlot(slotKey);
   }
 };

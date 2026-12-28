@@ -56,15 +56,18 @@ const helpers = {
   },
 };
 
+// Timers that never fire by default; a test can switch them on / 默认不触发的定时器，个别测试可打开
+const fakeWindow = {
+  setTimeout: () => 1,
+  clearTimeout: noop,
+};
+
 const operatorFile = loadTsModule(
   "src/lib/sync/operator_file.ts",
   {
     fallbackEmpty: true,
     globals: {
-      window: {
-        setTimeout: () => 1,
-        clearTimeout: noop,
-      },
+      window: fakeWindow,
     },
     mocks: (id) => {
       if (id === "obsidian") {
@@ -1202,6 +1205,84 @@ const getPersistedMarker = (store, filePath) => {
       assert.equal(await operatorFile.recoverInterruptedDownloads(fx.plugin), 1, "downloaded again");
     } finally {
       helpers.hashFileAsync = realHash;
+    }
+  });
+
+  // 29. 某一片写盘卡住：超时放弃，下一个大文件照常写完不受影响；卡住的那次之后才返回，也不写坏别的文件，自己保留标记
+  // A chunk write that stalls: given up after the limit, the next large file is written normally; when the stalled
+  // write returns later it harms no other file, and its own file keeps the marker.
+  await runGroup(
+    29,
+    "A stalled chunk write is given up, the next file is still written, and the late write harms nothing",
+    "写盘卡住时超时放弃，下一个文件照常写完，迟到的写入不写坏别的文件",
+    async () => {
+    const chunksA = makeThreeChunks();
+    const chunksB = [makeBytes(2 * MiB, 7), makeBytes(2 * MiB, 8), makeBytes(2 * MiB + 11, 9)];
+    const fx = createFixture({ existing: makeBytes(3 * MiB, 4) });
+    fx.putFile("other.mp4", makeBytes(1000, 5));
+    const append = fx.vault.appendBinary;
+    let release;
+    const stalled = new Promise((r) => {
+      release = r;
+    });
+    let stalledOnce = false;
+    fx.vault.appendBinary = async (file, buf, options) => {
+      if (file.path === "rec.m4a" && !stalledOnce) {
+        stalledOnce = true;
+        await stalled;
+      }
+      return append(file, buf, options);
+    };
+    const realSet = fakeWindow.setTimeout;
+    const realClear = fakeWindow.clearTimeout;
+    fakeWindow.setTimeout = (fn, ms) => (ms >= 60 * 1000 ? setTimeout(fn, 50) : 1);
+    fakeWindow.clearTimeout = (t) => clearTimeout(t);
+    try {
+      const sessionA = await fx.createSession(chunksA);
+      const sessionB = {
+        path: "other.mp4",
+        sessionId: "s2",
+        contentHash: "hB",
+        ctime: 1,
+        mtime: 7000,
+        lastTime: 1000,
+        size: chunksB.reduce((sum, c) => sum + c.byteLength, 0),
+        totalChunks: chunksB.length,
+        pageIndex: 1,
+        tempDir: ".plugin/temp-chunks/s2",
+        downloadedChunks: new Set(chunksB.map((_, i) => i)),
+      };
+      chunksB.forEach((chunk, i) => fx.putTemp(`${sessionB.tempDir}/${i}.bin`, chunk));
+      fx.plugin.fileDownloadSessions.set("s2", sessionB);
+
+      let guard;
+      await Promise.race([
+        Promise.all([operatorFile.testComplete(sessionA, fx.plugin), operatorFile.testComplete(sessionB, fx.plugin)]),
+        new Promise((_, reject) => {
+          guard = setTimeout(() => reject(new Error("the stalled write kept the next file waiting")), 3000);
+        }),
+      ]).finally(() => clearTimeout(guard));
+
+      assert.ok(sameBytes(fx.files.get("other.mp4").data, concatChunks(chunksB)), "the next file is written in full");
+      assert.equal(fx.plugin.fileSyncTasks.failed, 1, "the stalled write counts as failed");
+      assert.equal(operatorFile.hasPendingDownloadCommit(fx.plugin, "rec.m4a"), true, "the stalled file keeps its marker");
+      assert.equal(await operatorFile.inspectDownloadCommit(fx.plugin, "rec.m4a"), "held", "still busy while the write has not returned");
+      assert.equal(await operatorFile.recoverInterruptedDownloads(fx.plugin), 0, "no re-download over a write still running");
+
+      // The stalled write returns late and appends its chunk to its own file
+      // 卡住的写入迟迟返回，把那一片追加到它自己的文件
+      release();
+      await new Promise((r) => setTimeout(r, 20));
+
+      assert.ok(sameBytes(fx.files.get("other.mp4").data, concatChunks(chunksB)), "the late write did not touch the other file");
+      assert.equal(await operatorFile.inspectDownloadCommit(fx.plugin, "rec.m4a"), "held", "what the late write left is ours, not a user edit");
+      await operatorFile.fileModify(fx.files.get("rec.m4a"), fx.plugin, false, true);
+      assert.equal(fx.sent.filter((x) => x[0] === "FileUploadCheck").length, 0, "the stalled file is not uploaded");
+      assert.equal(conflictCopies(fx).length, 0, "no conflict copy of our own leftover");
+      assert.equal(await operatorFile.recoverInterruptedDownloads(fx.plugin), 1, "downloaded again once the write returned");
+    } finally {
+      fakeWindow.setTimeout = realSet;
+      fakeWindow.clearTimeout = realClear;
     }
   });
 
