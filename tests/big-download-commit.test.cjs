@@ -1286,6 +1286,82 @@ const getPersistedMarker = (store, filePath) => {
     }
   });
 
+  // 30. 写盘卡住后同一路径再来下载：被挡下的那次不能清掉“写盘中”，之后的也照样挡下，等卡住的返回后才重下
+  // A new download of a path whose write stalled is turned away without clearing the busy mark, so later ones are
+  // turned away too; once the stalled write returns, the file is downloaded again and comes out right.
+  await runGroup(
+    30,
+    "Downloads of a path whose write stalled are turned away until it returns, then the file is written right",
+    "写盘卡住的路径，在卡住的写入返回前一律挡下，返回后重下内容正确",
+    async () => {
+    const fx = createFixture({ existing: makeBytes(3 * MiB, 4) });
+    const append = fx.vault.appendBinary;
+    let release;
+    const stalled = new Promise((r) => {
+      release = r;
+    });
+    let stalledOnce = false;
+    fx.vault.appendBinary = async (file, buf, options) => {
+      if (!stalledOnce) {
+        stalledOnce = true;
+        await stalled;
+      }
+      return append(file, buf, options);
+    };
+    const later = (id, seed, mtime) => {
+      const chunks = [makeBytes(2 * MiB, seed), makeBytes(2 * MiB, seed + 1), makeBytes(2 * MiB + 5, seed + 2)];
+      const session = {
+        path: "rec.m4a",
+        sessionId: id,
+        contentHash: "h" + id,
+        ctime: 1,
+        mtime,
+        lastTime: 1000,
+        size: chunks.reduce((sum, c) => sum + c.byteLength, 0),
+        totalChunks: chunks.length,
+        pageIndex: 1,
+        tempDir: `.plugin/temp-chunks/${id}`,
+        downloadedChunks: new Set(chunks.map((_, i) => i)),
+      };
+      chunks.forEach((chunk, i) => fx.putTemp(`${session.tempDir}/${i}.bin`, chunk));
+      fx.plugin.fileDownloadSessions.set(id, session);
+      return { session, chunks };
+    };
+    const realSet = fakeWindow.setTimeout;
+    const realClear = fakeWindow.clearTimeout;
+    fakeWindow.setTimeout = (fn, ms) => (ms >= 60 * 1000 ? setTimeout(fn, 50) : 1);
+    fakeWindow.clearTimeout = (t) => clearTimeout(t);
+    try {
+      const sessionA = await fx.createSession(makeThreeChunks());
+      await operatorFile.testComplete(sessionA, fx.plugin);
+      assert.equal(fx.plugin.fileSyncTasks.failed, 1, "the stalled write counts as failed");
+      const afterA = fx.files.get("rec.m4a").data.slice();
+
+      const b = later("s2", 20, 6000);
+      await operatorFile.testComplete(b.session, fx.plugin);
+      assert.equal(fx.plugin.fileSyncTasks.failed, 2, "a second download is turned away");
+      assert.equal(await operatorFile.inspectDownloadCommit(fx.plugin, "rec.m4a"), "held", "still busy after the second was turned away");
+
+      const c = later("s3", 30, 7000);
+      await operatorFile.testComplete(c.session, fx.plugin);
+      assert.equal(fx.plugin.fileSyncTasks.failed, 3, "a third download is turned away too");
+      assert.ok(sameBytes(fx.files.get("rec.m4a").data, afterA), "nothing was written over the stalled write");
+
+      release();
+      await new Promise((r) => setTimeout(r, 20));
+
+      const d = later("s4", 40, 8000);
+      await operatorFile.testComplete(d.session, fx.plugin);
+      assert.equal(fx.plugin.fileSyncTasks.failed, 3, "the download after the stalled write returned goes through");
+      assert.ok(sameBytes(fx.files.get("rec.m4a").data, concatChunks(d.chunks)), "the file comes out right");
+      assert.equal(operatorFile.hasPendingDownloadCommit(fx.plugin, "rec.m4a"), false, "marker cleared");
+      assert.equal(conflictCopies(fx).length, 0, "no conflict copy");
+    } finally {
+      fakeWindow.setTimeout = realSet;
+      fakeWindow.clearTimeout = realClear;
+    }
+  });
+
   console.log(`SUMMARY  Big download commit tests passed (${passedGroups} groups) / 大附件分片落盘测试全部通过（共 ${passedGroups} 组）`);
 })().catch((err) => {
   console.error(err);

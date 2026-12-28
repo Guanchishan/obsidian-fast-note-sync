@@ -1928,8 +1928,15 @@ const handleFileChunkDownloadComplete = async function (session: FileDownloadSes
   const releaseOwner = (s: FileDownloadSession) => runtime.downloadGuard.release(s);
   const slotKey = session.initialSlotKey || `download_${session.path}`;
   const normalizedPath = normalizePath(session.path);
-  const commit: { marked: boolean; wrote: boolean; previous: DownloadCommitMeta | null; lingering: Promise<unknown> | null } = {
+  const commit: {
+    marked: boolean;
+    wrote: boolean;
+    activated: boolean;
+    previous: DownloadCommitMeta | null;
+    lingering: Promise<unknown> | null;
+  } = {
     marked: false,
+    activated: false,
     wrote: false,
     previous: null,
     lingering: null,
@@ -2032,6 +2039,7 @@ const handleFileChunkDownloadComplete = async function (session: FileDownloadSes
       // 上面的检查会让出执行；期间本地修改或取消可能已经抢先。
       runtime.downloadGuard.assertCommittable(plugin, session);
       store.setActive(normalizedPath, true);
+      commit.activated = true;
       const sameVersion =
         previous &&
         previous.size === session.size &&
@@ -2157,7 +2165,10 @@ const handleFileChunkDownloadComplete = async function (session: FileDownloadSes
     }
     await runtime.downloadStorage.cleanupSession(plugin, session, releaseOwner, true);
   } finally {
-    const lingering = commit.lingering;
+    // Only the download that marked the path busy clears it: one turned away because an earlier write is still
+    // running must not clear that write's mark.
+    // 只有自己标记了“写盘中”的下载才清除它：因前一次写盘未返回而被挡下的下载，不能把那次的标记清掉。
+    const lingering = commit.activated ? commit.lingering : null;
     if (lingering) {
       // Keep the path busy until the stalled step returns, then record what it left on disk
       // 卡住的那一步返回之前该路径保持写盘中，返回后记下它在磁盘上留下的内容
@@ -2166,7 +2177,7 @@ const handleFileChunkDownloadComplete = async function (session: FileDownloadSes
         if (commit.marked) await runtime.downloadCommits.settleFailed(plugin, normalizedPath, true, commit.previous).catch(() => undefined);
         dump(`Stalled write returned: ${normalizedPath}`);
       });
-    } else {
+    } else if (commit.activated) {
       runtime.downloadCommits.setActive(normalizedPath, false);
     }
     plugin.concurrencyLimiter.releaseSlot(slotKey);
